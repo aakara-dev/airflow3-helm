@@ -1,0 +1,7 @@
+# nonprod: one shared instance for cat_dev, cat_uat, dog_dev, dog_intg, dog_uat, fox_dev.
+config:
+  core:
+    parallelism: 128
+
+# If terraform create_node_pools = false, replace the nodeSelector/tolerations in
+# values-base.yaml with the labels of an existing pool here.

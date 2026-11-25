@@ -1,0 +1,8 @@
+# Versions are pinned by the official Airflow 3.4.0 constraints file for Python 3.12
+# (see Dockerfile AIRFLOW_CONSTRAINTS_URL). Do not add pins here unless a package is
+# absent from the constraints file.
+apache-airflow-providers-microsoft-azure
+apache-airflow-providers-fab
+apache-airflow-providers-cncf-kubernetes
+apache-airflow-providers-celery
+authlib

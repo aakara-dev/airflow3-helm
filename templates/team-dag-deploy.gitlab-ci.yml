@@ -1,0 +1,138 @@
+# Reusable DAG deploy pipeline for team repositories (cat, dog, fox, ...).
+#
+# In the team repo's .gitlab-ci.yml:
+#
+#   include:
+#     - project: platform/airflow3-platform
+#       ref: <pinned tag>
+#       file: templates/team-dag-deploy.gitlab-ci.yml
+#       inputs:
+#         team: cat
+#         platform_image: acrdataplatform.azurecr.io/airflow3-platform:3.4.0-py3.12-<sha>
+#         storage_account_nonprod: stairflow3nonprod
+#         storage_account_prod: stairflow3prod
+#         branch_subenvs: "develop=dev,release/uat=uat,main=prod"
+#
+# Authentication is secretless: GitLab OIDC (id_tokens) -> federated credential on the team's
+# CI principal (config/teams.yaml ci_principal_ids). Terraform grants that principal write
+# access ONLY under dags/<team>_<subenv>/ (ABAC). Required protected CI variables in the team
+# repo: AZURE_CLIENT_ID_NONPROD, AZURE_CLIENT_ID_PROD, AZURE_TENANT_ID.
+# The runner must be able to pull platform_image from ACR (DOCKER_AUTH_CONFIG or ACR pull access).
+
+spec:
+  inputs:
+    team:
+      description: Team key from config/teams.yaml (e.g. cat).
+      regex: ^[a-z][a-z0-9]{1,20}$
+    platform_image:
+      description: Platform image the DAGs are validated against (match what is deployed).
+    storage_account_nonprod:
+      description: Airflow 3 storage account for the nonprod instance.
+    storage_account_prod:
+      description: Airflow 3 storage account for the prod instance.
+    branch_subenvs:
+      description: Comma-separated branch=subenv map. Subenv "prod" deploys to the prod instance.
+      default: "develop=dev,main=prod"
+    dags_dir:
+      description: Folder in the team repo that holds DAG files (synced as the bundle root).
+      default: dags
+    az_image:
+      default: mcr.microsoft.com/azure-cli:2.93.0
+---
+stages:
+  - dag-validate
+  - dag-deploy
+
+variables:
+  TEAM: $[[ inputs.team ]]
+  DAGS_DIR: $[[ inputs.dags_dir ]]
+  BRANCH_SUBENVS: $[[ inputs.branch_subenvs ]]
+
+# Resolves TEAM_SUBENV / TEAM_ENV / TARGET (nonprod|prod) for the current branch.
+.resolve_team_env: &resolve_team_env |
+  TEAM_SUBENV=""; MAPPED=false
+  IFS=',' read -ra pairs <<< "${BRANCH_SUBENVS}"
+  for pair in "${pairs[@]}"; do
+    if [ "${pair%%=*}" = "${CI_COMMIT_BRANCH:-}" ]; then TEAM_SUBENV="${pair#*=}"; MAPPED=true; fi
+  done
+  # Unmapped branches and merge requests validate against the first mapped sub-environment
+  # but never deploy.
+  if [ -z "${TEAM_SUBENV}" ]; then first="${pairs[0]}"; TEAM_SUBENV="${first#*=}"; fi
+  TEAM_ENV="${TEAM}_${TEAM_SUBENV}"
+  if [ "${TEAM_SUBENV}" = "prod" ]; then TARGET=prod; else TARGET=nonprod; fi
+  export TEAM_SUBENV TEAM_ENV TARGET MAPPED
+  echo "team_env=${TEAM_ENV} target=${TARGET} mapped=${MAPPED}"
+
+dag-validate:
+  stage: dag-validate
+  image:
+    name: $[[ inputs.platform_image ]]
+    entrypoint: [""]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+  script:
+    - *resolve_team_env
+    - python -m compileall -q "${DAGS_DIR}"
+    # Import check with the baked cluster policies: <team_env>_ prefix, tags, timeouts, executors.
+    - AIRFLOW_PLATFORM_EXPECTED_TEAM_ENV="${TEAM_ENV}" python /opt/airflow/platform_ci/validate_dags.py "${DAGS_DIR}"
+
+.dag-deploy:
+  stage: dag-deploy
+  image: $[[ inputs.az_image ]]
+  needs: ["dag-validate"]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: api://AzureADTokenExchange
+  script:
+    - *resolve_team_env
+    - |
+      set -euo pipefail
+      if [ "${MAPPED}" != "true" ]; then
+        echo "branch ${CI_COMMIT_BRANCH} is not in branch_subenvs; nothing to deploy"; exit 0
+      fi
+      # A job may only deploy to its own instance (prod is reachable only via the gated job).
+      if [ "${TARGET}" != "${EXPECT_TARGET}" ]; then
+        echo "team_env ${TEAM_ENV} targets ${TARGET}, but this job deploys ${EXPECT_TARGET}; skipping"; exit 0
+      fi
+      if [ "${TARGET}" = "prod" ]; then
+        ACCOUNT="$[[ inputs.storage_account_prod ]]"; CLIENT_ID="${AZURE_CLIENT_ID_PROD:?}"
+      else
+        ACCOUNT="$[[ inputs.storage_account_nonprod ]]"; CLIENT_ID="${AZURE_CLIENT_ID_NONPROD:?}"
+      fi
+      az login --service-principal --username "${CLIENT_ID}" --tenant "${AZURE_TENANT_ID:?}" \
+        --federated-token "${GITLAB_OIDC_TOKEN}" --allow-no-subscriptions --output none
+      # Mirror ONLY this team's folder. --delete-destination removes DAGs deleted from the repo;
+      # blob soft delete (7 days) on the account allows recovery from a bad sync.
+      az storage blob sync \
+        --auth-mode login \
+        --account-name "${ACCOUNT}" \
+        --container dags \
+        --source "${DAGS_DIR}" \
+        --destination "${TEAM_ENV}/" \
+        --delete-destination true \
+        --exclude-pattern "*.pyc"
+      echo "synced ${DAGS_DIR}/ -> ${ACCOUNT}/dags/${TEAM_ENV}/ (picked up within the bundle refresh interval, 60s)"
+
+dag-deploy:nonprod:
+  extends: .dag-deploy
+  variables:
+    EXPECT_TARGET: nonprod
+  environment:
+    name: $[[ inputs.team ]]-nonprod
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != "main"
+      when: on_success
+
+dag-deploy:prod:
+  extends: .dag-deploy
+  variables:
+    EXPECT_TARGET: prod
+  environment:
+    name: $[[ inputs.team ]]-prod
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual # prod approval gate
+      allow_failure: false

@@ -1,0 +1,225 @@
+# Shared Airflow 3.4 platform - base values for chart apache-airflow/airflow 1.22.0.
+# Layering (CI): values-base.yaml -> values-<env>.yaml -> build/<env>/team-values.yaml
+#                -> build/<env>/tf-values.yaml (Terraform outputs) -> --set images.airflow.*
+# Keys verified with: helm show values apache-airflow/airflow --version 1.22.0
+
+airflowVersion: "3.4.0"
+# Every Airflow image (components, jobs AND the KubernetesExecutor pod template) falls back to
+# these. CI sets them to <acr>/airflow3-platform:3.4.0-py3.12-<sha>: defaultAirflowRepository
+# via build/<env>/tf-values.yaml, defaultAirflowTag via --set. Never leave the upstream image
+# here: it lacks the cluster policies and team-aware auth manager.
+defaultAirflowRepository: ~
+defaultAirflowTag: ~
+
+images:
+  airflow:
+    pullPolicy: IfNotPresent
+  pod_template:
+    pullPolicy: IfNotPresent
+
+# The image bakes /opt/airflow/config/airflow_local_settings.py (cluster policies). The chart's
+# default airflowLocalSettings would be mounted over it via subPath, so it must stay empty.
+airflowLocalSettings: ""
+
+# Chart-level executor list decides which components are deployed (Celery workers + pod
+# template). The per-team executor string with ';team=' syntax is not accepted by the chart's
+# schema, so it is set in config.core.executor by the rendered team-values.yaml.
+executor: "CeleryExecutor,KubernetesExecutor"
+
+# ---------------------------------------------------------------- secrets (no plaintext)
+# All created by the helm-deploy CI job from Key Vault before `helm upgrade`.
+data:
+  metadataSecretName: airflow3-metadata # key: connection
+  brokerUrlSecretName: airflow3-broker-url # key: connection
+fernetKeySecretName: airflow3-fernet-key # key: fernet-key
+apiSecretKeySecretName: airflow3-api-secret-key # key: api-secret-key
+jwtSecretName: airflow3-jwt-secret # key: jwt-secret
+
+postgresql:
+  enabled: false # existing Azure PG16 Flexible Server
+
+# Airflow 3 tasks talk to the API server (Task Execution API), not the DB, so DB connections
+# are bounded by control-plane replicas; the shared server's own pooler is left untouched.
+pgbouncer:
+  enabled: false
+
+redis:
+  enabled: true
+  passwordSecretName: airflow3-redis-password # key: password
+  persistence:
+    enabled: true
+    size: 1Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+createUserJob:
+  enabled: false # users come from Entra ID
+
+flower:
+  enabled: false
+
+# ---------------------------------------------------------------- platform env
+env:
+  # Remote logs, bundles and temp files authenticate with Workload Identity: WasbHook falls
+  # back to DefaultAzureCredential, which reads the AZURE_* env injected by the WI webhook.
+  - name: AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID
+    value: wasb_default
+# Team list + FAB role mapping, rendered from config/teams.yaml into extraConfigMaps.
+extraEnvFrom: |
+  - configMapRef:
+      name: airflow3-platform-teams
+
+config:
+  core:
+    auth_manager: platform_auth.team_fab_auth_manager.TeamAwareFabAuthManager
+    load_examples: "False"
+    max_active_tasks_per_dag: 32
+    parallelism: 256
+  dag_processor:
+    dag_bundle_storage_path: /opt/airflow/dag_bundles
+    refresh_interval: 60
+  logging:
+    remote_logging: "True"
+    # WasbRemoteLogIO strips "wasb://"; logs land in container `logs` under task-logs/.
+    remote_base_log_folder: "wasb://task-logs"
+    delete_local_logs: "True"
+  azure_remote_logging:
+    remote_wasb_log_container: logs
+  database:
+    sql_alchemy_pool_size: 5
+    sql_alchemy_max_overflow: 10
+    sql_alchemy_pool_recycle: 1800
+  celery:
+    worker_concurrency: 16
+  kubernetes_executor:
+    delete_worker_pods: "True"
+    delete_worker_pods_on_failure: "False"
+    worker_pods_creation_batch_size: 16
+  scheduler:
+    task_instance_heartbeat_timeout: 600
+
+# ---------------------------------------------------------------- scheduling
+# Control-plane pods -> dedicated platform pool (terraform/nodepools.tf).
+nodeSelector:
+  airflow3.platform/pool: platform
+tolerations:
+  - key: airflow3.platform/pool
+    operator: Equal
+    value: platform
+    effect: NoSchedule
+
+# Namespace guard rails against noisy neighbours.
+quotas:
+  requests.cpu: "200"
+  requests.memory: 600Gi
+  limits.memory: 1200Gi
+  pods: "800"
+limits:
+  - type: Container
+    default: { cpu: "1", memory: 2Gi }
+    defaultRequest: { cpu: 250m, memory: 512Mi }
+    max: { cpu: "8", memory: 32Gi }
+
+# ---------------------------------------------------------------- components
+# Every component that runs Airflow code uses an explicit ServiceAccount name that matches a
+# federated credential in terraform/identity.tf, and carries the Workload Identity pod label.
+# The client-id annotation is injected from Terraform outputs (build/<env>/tf-values.yaml).
+scheduler:
+  replicas: 1
+  labels: { azure.workload.identity/use: "true" }
+  serviceAccount: { create: true, name: airflow3-scheduler }
+  resources:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { cpu: "2", memory: 4Gi }
+  podDisruptionBudget:
+    enabled: true
+    config: { maxUnavailable: 1 }
+
+dagProcessor:
+  enabled: true
+  replicas: 1
+  labels: { azure.workload.identity/use: "true" }
+  serviceAccount: { create: true, name: airflow3-dag-processor }
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { cpu: "2", memory: 4Gi }
+  podDisruptionBudget:
+    enabled: true
+    config: { maxUnavailable: 1 }
+
+apiServer:
+  replicas: 1
+  labels: { azure.workload.identity/use: "true" }
+  serviceAccount: { create: true, name: airflow3-api-server }
+  args: ["bash", "-c", "exec airflow api-server --proxy-headers"]
+  # apiServerConfig is injected with: --set-file apiServer.apiServerConfig=helm/webserver_config.py
+  env:
+    # Only the API server gets the OIDC client secret.
+    - name: AIRFLOW3_ENTRA_CLIENT_SECRET
+      valueFrom:
+        secretKeyRef: { name: airflow3-entra-oidc, key: client-secret }
+    - name: FORWARDED_ALLOW_IPS
+      value: "*" # only reachable through the internal ingress
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { cpu: "2", memory: 3Gi }
+  podDisruptionBudget:
+    enabled: true
+    config: { maxUnavailable: 1 }
+
+triggerer:
+  replicas: 1
+  labels: { azure.workload.identity/use: "true" }
+  serviceAccount: { create: true, name: airflow3-triggerer }
+  resources:
+    requests: { cpu: 250m, memory: 1Gi }
+    limits: { cpu: "1", memory: 2Gi }
+
+migrateDatabaseJob:
+  labels: { azure.workload.identity/use: "true" }
+  serviceAccount: { create: true, name: airflow3-migrate-db }
+
+# Task execution -> dedicated worker pool. Inherited by every Celery worker set and by
+# KubernetesExecutor task pods (pod template).
+workers:
+  labels: { azure.workload.identity/use: "true" }
+  serviceAccount: { create: true, name: airflow3-worker }
+  nodeSelector:
+    airflow3.platform/pool: worker
+  tolerations:
+    - key: airflow3.platform/pool
+      operator: Equal
+      value: worker
+      effect: NoSchedule
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { cpu: "2", memory: 4Gi }
+  celery:
+    # No shared default worker: each team_env gets its own set (rendered from teams.yaml)
+    # listening only on its own queue, forced by task_policy in airflow_local_settings.py.
+    enableDefault: false
+    persistence:
+      enabled: false
+    podDisruptionBudget:
+      enabled: true
+      config: { maxUnavailable: 1 }
+  kubernetes:
+    serviceAccount: { create: true, name: airflow3-worker-k8s }
+
+logs:
+  persistence:
+    enabled: false
+
+ingress:
+  apiServer:
+    enabled: true
+    ingressClassName: nginx-internal
+    pathType: Prefix
+    # hosts injected from Terraform outputs (build/<env>/tf-values.yaml)
+
+statsd:
+  enabled: true
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 200m, memory: 128Mi }

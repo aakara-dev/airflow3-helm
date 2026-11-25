@@ -1,0 +1,26 @@
+# prod: one shared instance for cat_prod and dog_prod. HA control plane.
+config:
+  core:
+    parallelism: 256
+
+scheduler:
+  replicas: 2
+dagProcessor:
+  replicas: 2
+triggerer:
+  replicas: 2
+apiServer:
+  replicas: 2
+  resources:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { cpu: "2", memory: 4Gi }
+
+workers:
+  resources:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { cpu: "4", memory: 8Gi }
+
+redis:
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }

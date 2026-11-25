@@ -1,0 +1,75 @@
+# Single source of truth for teams on the shared Airflow 3 platform.
+#
+# Read by:
+#   - scripts/render_team_config.py  -> Helm values (bundles, executors, worker sets, role mapping)
+#   - terraform/identity.tf          -> per-team federated credentials + CI blob-prefix RBAC
+#   - helm/bootstrap/                -> team creation (via the rendered teams.txt)
+#
+# One Airflow instance per platform environment (nonprod, prod) is shared by every team.
+# An Airflow "team" is a team sub-environment: <team>_<subenv>, e.g. cat_dev.
+# Team names must match Airflow's TEAM_NAME_PATTERN (?!.*__)[a-z0-9_-]{3,50}.
+#
+# Placeholder object IDs (00000000-...) must be replaced with real Entra ID values.
+
+platform:
+  # Entra group whose members get the FAB Admin role (sees every team).
+  admin_groups:
+    nonprod: "00000000-0000-0000-0000-00000000a001" # airflow-nonprod-admin
+    prod: "00000000-0000-0000-0000-00000000a002" # airflow-prod-admin
+  # Executor order per team: first entry is the team default.
+  # Celery first = short tasks start instantly; KubernetesExecutor stays available
+  # for heavy tasks via executor="KubernetesExecutor" on the operator.
+  default_executors: [CeleryExecutor, KubernetesExecutor]
+  # Defaults for each team's dedicated Celery worker set (KEDA-scaled on its queue).
+  default_worker_set:
+    min_replicas: 0
+    max_replicas: 5
+
+teams:
+  cat:
+    entra_groups:
+      nonprod: "00000000-0000-0000-0000-0000000c0001" # airflow-nonprod-cat
+      prod: "00000000-0000-0000-0000-0000000c0002" # airflow-prod-cat
+    # FAB base role granted to the group (Viewer | User | Op).
+    fab_role: User
+    # Service principal / managed identity used by the team's DAG repo pipeline.
+    # Gets write access only to dags/<team_env>/ (ABAC condition). Optional.
+    ci_principal_ids:
+      nonprod: "00000000-0000-0000-0000-0000000c00c1"
+      prod: "00000000-0000-0000-0000-0000000c00c2"
+    envs:
+      nonprod:
+        dev: {}
+        uat: {}
+      prod:
+        prod:
+          worker_set: { min_replicas: 1, max_replicas: 10 }
+
+  dog:
+    entra_groups:
+      nonprod: "00000000-0000-0000-0000-0000000d0001" # airflow-nonprod-dog
+      prod: "00000000-0000-0000-0000-0000000d0002" # airflow-prod-dog
+    fab_role: User
+    ci_principal_ids:
+      nonprod: "00000000-0000-0000-0000-0000000d00c1"
+      prod: "00000000-0000-0000-0000-0000000d00c2"
+    envs:
+      nonprod:
+        dev:
+          # Heavy-workload sub-env: KubernetesExecutor is the default here.
+          executors: [KubernetesExecutor, CeleryExecutor]
+        intg: {}
+        uat: {}
+      prod:
+        prod:
+          worker_set: { min_replicas: 1, max_replicas: 10 }
+
+  fox:
+    entra_groups:
+      nonprod: "00000000-0000-0000-0000-0000000f0001" # airflow-nonprod-fox
+      prod: "00000000-0000-0000-0000-0000000f0002" # airflow-prod-fox
+    fab_role: User
+    envs:
+      nonprod:
+        dev: {}
+      prod: {}

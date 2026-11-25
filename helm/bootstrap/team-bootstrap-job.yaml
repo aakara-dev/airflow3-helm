@@ -1,0 +1,106 @@
+# Idempotent team bootstrap for the shared Airflow 3 instance. Rendered with envsubst by CI:
+#   IMAGE      platform image, e.g. <acr>/airflow3-platform:3.4.0-py3.12-<sha>
+#   PHASE      pre  -> before `helm upgrade`: db migrate + create missing teams. Must run first
+#                      because the scheduler rejects executor config for teams not in the DB.
+#              post -> after `helm upgrade`: teams sync (from bundle config), team marker roles
+#                      for FAB, and `airflow teams verify`.
+#   NAMESPACE  release namespace
+# CI deletes the previous Job of the same phase before applying (Job specs are immutable).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: airflow3-bootstrap
+  namespace: ${NAMESPACE}
+  labels: { app.kubernetes.io/part-of: airflow3, app.kubernetes.io/component: bootstrap }
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: airflow3-team-bootstrap-${PHASE}
+  namespace: ${NAMESPACE}
+  labels: { app.kubernetes.io/part-of: airflow3, app.kubernetes.io/component: bootstrap }
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: { app.kubernetes.io/part-of: airflow3, app.kubernetes.io/component: bootstrap }
+    spec:
+      serviceAccountName: airflow3-bootstrap
+      restartPolicy: Never
+      securityContext:
+        runAsUser: 50000
+        runAsGroup: 0
+        fsGroup: 0
+        runAsNonRoot: true
+      nodeSelector:
+        airflow3.platform/pool: platform
+      tolerations:
+        - { key: airflow3.platform/pool, operator: Equal, value: platform, effect: NoSchedule }
+      containers:
+        - name: bootstrap
+          image: ${IMAGE}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          env:
+            - name: PHASE
+              value: "${PHASE}"
+            - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+              valueFrom:
+                secretKeyRef: { name: airflow3-metadata, key: connection }
+            - name: AIRFLOW__CORE__FERNET_KEY
+              valueFrom:
+                secretKeyRef: { name: airflow3-fernet-key, key: fernet-key }
+            - name: AIRFLOW__CORE__MULTI_TEAM
+              value: "True"
+            - name: AIRFLOW__CORE__AUTH_MANAGER
+              value: platform_auth.team_fab_auth_manager.TeamAwareFabAuthManager
+            # Plain executor: CLI commands here must not validate per-team executors.
+            - name: AIRFLOW__CORE__EXECUTOR
+              value: CeleryExecutor
+            - name: AIRFLOW__CORE__LOAD_EXAMPLES
+              value: "False"
+          command: ["bash", "-ceu"]
+          args:
+            - |
+              mapfile -t TEAMS < <(grep -Ev '^\s*(#|$)' /bootstrap/teams.txt)
+              echo "phase=${PHASE} teams=${TEAMS[*]}"
+
+              if [[ "${PHASE}" == "pre" ]]; then
+                airflow db migrate
+                existing="$(airflow teams list -o json | python -c 'import json,sys; print("\n".join(t["name"] for t in json.load(sys.stdin)))')"
+                for team in "${TEAMS[@]}"; do
+                  if grep -qx "${team}" <<<"${existing}"; then
+                    echo "team ${team}: exists"
+                  else
+                    airflow teams create "${team}"
+                  fi
+                done
+              elif [[ "${PHASE}" == "post" ]]; then
+                # Bundle config comes from the release's airflow.cfg (mounted below).
+                airflow teams sync
+                roles=()
+                for team in "${TEAMS[@]}"; do roles+=("team__${team}"); done
+                # FAB add_role is a no-op for existing roles. Marker roles carry no
+                # permissions; base roles (User/Viewer/Op) grant them.
+                airflow roles create "${roles[@]}"
+                airflow teams verify
+              else
+                echo "unknown PHASE=${PHASE}" >&2; exit 2
+              fi
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "1", memory: 1Gi }
+          volumeMounts:
+            - { name: teams, mountPath: /bootstrap, readOnly: true }
+            - { name: airflow-cfg, mountPath: /opt/airflow/airflow.cfg, subPath: airflow.cfg, readOnly: true }
+      volumes:
+        - name: teams
+          configMap: { name: airflow3-team-bootstrap }
+        # The release ConfigMap does not exist before the first install; only `post` needs it.
+        - name: airflow-cfg
+          configMap: { name: airflow3-config, optional: true }

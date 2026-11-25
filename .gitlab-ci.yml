@@ -1,0 +1,201 @@
+# Platform pipeline for the shared multi-team Airflow 3.4 instance.
+#
+# Promotion: develop -> nonprod (automatic); main -> prod (manual gates on apply + deploy).
+# Merge requests run validation only (protected Azure credentials are not exposed to them).
+#
+# Required CI/CD variables (Settings > CI/CD > Variables; protected + masked, scoped per environment):
+#   ARM_CLIENT_ID, ARM_CLIENT_SECRET, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID   existing deployment SP
+#   ACR_NAME                                                               existing ACR (short name)
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "develop"
+      variables: { ENV: nonprod }
+    - if: $CI_COMMIT_BRANCH == "main"
+      variables: { ENV: prod }
+
+stages:
+  - validate
+  - build-image
+  - terraform-plan
+  - terraform-apply
+  - helm-deploy
+  - verify
+
+variables:
+  GIT_DEPTH: "0" # image tag uses `git log -- docker/`
+  TF_IMAGE: hashicorp/terraform:1.17.2
+  AZ_IMAGE: mcr.microsoft.com/azure-cli:2.93.0
+  PY_IMAGE: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+  SHELLCHECK_IMAGE: koalaman/shellcheck-alpine:v0.11.0
+  UV_VERSION: "0.12.5"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+# ------------------------------------------------------------------ templates
+.deploy_branches:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop" || $CI_COMMIT_BRANCH == "main"
+
+.python:
+  image: $PY_IMAGE
+  before_script:
+    - pip install --no-cache-dir --quiet "uv==${UV_VERSION}"
+    - uv sync --frozen --quiet
+
+.az:
+  image: $AZ_IMAGE
+  before_script:
+    - tdnf install -y --quiet gettext git tar gzip >/dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+
+.terraform:
+  image:
+    name: $TF_IMAGE
+    entrypoint: [""]
+  before_script:
+    - cd terraform
+    - terraform init -backend-config="envs/${ENV}.backend.hcl"
+
+# ------------------------------------------------------------------ validate
+validate:python:
+  extends: .python
+  stage: validate
+  script:
+    - python -m compileall -q scripts docker helm
+    - uv run ruff check .
+    - uv run ruff format --check .
+    - uv run pytest
+    - uv run scripts/render_team_config.py --env nonprod --check
+    - uv run scripts/render_team_config.py --env prod --check
+    # Rendered team config is consumed by terraform-plan (tfvars) and helm-deploy (values).
+    - uv run scripts/render_team_config.py --env nonprod
+    - uv run scripts/render_team_config.py --env prod
+  artifacts:
+    paths: [build/]
+    expire_in: 7 days
+
+validate:shell:
+  stage: validate
+  image:
+    name: $SHELLCHECK_IMAGE
+    entrypoint: [""]
+  script:
+    - shellcheck -x -P SCRIPTDIR -s bash scripts/ci/*.sh
+
+validate:terraform:
+  stage: validate
+  image:
+    name: $TF_IMAGE
+    entrypoint: [""]
+  script:
+    - terraform -chdir=terraform fmt -check -recursive -diff
+    - terraform -chdir=terraform init -backend=false
+    - terraform -chdir=terraform validate
+
+validate:helm:
+  extends: .python
+  stage: validate
+  needs: ["validate:python"]
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
+    - bash -c 'source scripts/ci/lib.sh && install_helm'
+    - helm repo add apache-airflow https://airflow.apache.org
+    - helm pull apache-airflow/airflow --version 1.22.0 --untar --untardir /tmp/chart
+    - |
+      set -euo pipefail
+      for env in nonprod prod; do
+        uv run scripts/tf_outputs_to_values.py scripts/tests/fixtures/tf-outputs.sample.json "build/${env}/tf-values.ci.yaml"
+        args=(--namespace airflow3
+              -f helm/values-base.yaml -f "helm/values-${env}.yaml"
+              -f "build/${env}/team-values.yaml" -f "build/${env}/tf-values.ci.yaml"
+              --set-string defaultAirflowTag=ci --set-file apiServer.apiServerConfig=helm/webserver_config.py)
+        helm lint /tmp/chart/airflow "${args[@]}"
+        helm template airflow3 /tmp/chart/airflow "${args[@]}" > "build/${env}/rendered.yaml"
+        # Guard rails: platform image everywhere, and no chart-mounted local settings
+        # (it would shadow the baked cluster policies).
+        if grep -E '^\s+image: apache/airflow' "build/${env}/rendered.yaml"; then exit 1; fi
+        if grep -q 'subPath: airflow_local_settings.py' "build/${env}/rendered.yaml"; then exit 1; fi
+      done
+
+# ------------------------------------------------------------------ build
+build-image:
+  extends: [.az, .deploy_branches]
+  stage: build-image
+  needs: ["validate:python", "validate:shell"]
+  script:
+    - scripts/ci/build_image.sh
+
+# ------------------------------------------------------------------ terraform
+terraform-plan:
+  extends: [.terraform, .deploy_branches]
+  stage: terraform-plan
+  needs: ["validate:python", "validate:terraform"]
+  resource_group: airflow3-$ENV
+  script:
+    - terraform plan -var-file="envs/${ENV}.tfvars" -var-file="../build/${ENV}/terraform.auto.tfvars.json" -out=tfplan
+    - terraform show -no-color tfplan > tfplan.txt
+  artifacts:
+    # The binary plan can contain sensitive values (generated secrets): restrict and expire.
+    access: developer
+    paths: [terraform/tfplan, terraform/tfplan.txt, terraform/.terraform.lock.hcl]
+    expire_in: 1 day
+
+terraform-apply:
+  extends: .terraform
+  stage: terraform-apply
+  needs: ["validate:python", "terraform-plan"]
+  resource_group: airflow3-$ENV
+  environment:
+    name: $ENV
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual # prod approval gate (protect the `prod` environment for approvers)
+      allow_failure: false
+  script:
+    - terraform apply -auto-approve tfplan
+    # Outputs are identifiers only (no secrets); helm-deploy reads them.
+    - terraform output -json > "../build/${ENV}/tf-outputs.json"
+  artifacts:
+    paths: ["build/${ENV}/tf-outputs.json"]
+    expire_in: 7 days
+
+render-tf-values:
+  extends: [.python, .deploy_branches]
+  stage: terraform-apply
+  needs: ["validate:python", "terraform-apply"]
+  script:
+    - uv run scripts/tf_outputs_to_values.py "build/${ENV}/tf-outputs.json" "build/${ENV}/tf-values.yaml"
+  artifacts:
+    paths: ["build/${ENV}/tf-values.yaml"]
+    expire_in: 7 days
+
+# ------------------------------------------------------------------ deploy
+helm-deploy:
+  extends: .az
+  stage: helm-deploy
+  needs:
+    - validate:python
+    - terraform-apply
+    - render-tf-values
+    - job: build-image
+      optional: true
+  resource_group: airflow3-$ENV
+  environment:
+    name: $ENV
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+      allow_failure: false
+  script:
+    - scripts/ci/helm_deploy.sh
+
+verify:
+  extends: [.az, .deploy_branches]
+  stage: verify
+  needs: ["terraform-apply", "helm-deploy"]
+  script:
+    - scripts/ci/verify.sh

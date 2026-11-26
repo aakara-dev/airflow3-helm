@@ -76,6 +76,10 @@ config:
     load_examples: "False"
     max_active_tasks_per_dag: 32
     parallelism: 256
+  secrets:
+    # The secrets cache is not team-scoped in multi-team mode (3.4.0 security notice), so a
+    # cached connection/variable could be served across teams. Correctness over speed.
+    use_cache: "False"
   dag_processor:
     dag_bundle_storage_path: /opt/airflow/dag_bundles
     refresh_interval: 60

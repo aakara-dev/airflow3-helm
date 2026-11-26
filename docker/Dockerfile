@@ -40,7 +40,8 @@ RUN mkdir -p /opt/airflow/dag_bundles \
 # Test stage: `docker build --target test .` (CI runs it with `az acr build --target test --no-push`).
 FROM platform AS test
 COPY --chown=airflow:root tests/ /tmp/tests/
-RUN pip install --no-cache-dir pytest \
+# Same pytest as uv.lock for the host-side tests.
+RUN pip install --no-cache-dir pytest==9.2.0 \
     && python -m pytest -q -p no:cacheprovider /tmp/tests
 
 # Default (last) stage = the image that is pushed and deployed.

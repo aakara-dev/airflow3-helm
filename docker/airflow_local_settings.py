@@ -7,16 +7,32 @@ Team resolution: each team_env has its own WasbDagBundle named after it, synced 
 [dag_processor] dag_bundle_storage_path/<bundle_name>/. The first path component below the
 storage root is therefore the team_env. CI import checks (no bundle path) set
 AIRFLOW_PLATFORM_EXPECTED_TEAM_ENV instead.
+
+Team-owned Variables, Connections and Pools must be named "<team_env>_<name>". This is
+enforced twice:
+  * parse time: a task's pool and every literal *conn_id (tasks, mapped tasks, callbacks)
+    must carry the DAG's own team_env prefix, or be a platform connection;
+  * write time: ORM hooks refuse team-owned rows with another name, whether they come
+    from the UI, the REST API or the CLI (a 400 in the API).
+Platform rows (team_name NULL) and the per-team default_pool_<team_env> are exempt.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 
 from airflow.exceptions import AirflowClusterPolicyViolation
+from fastapi import HTTPException
+from sqlalchemy import event
+from sqlalchemy.orm import Mapper
+
+# airflow.settings copies every public name of this module into its own namespace; keep
+# that to the hooks Airflow looks up.
+__all__ = ["dag_policy", "task_policy"]
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +45,20 @@ DEFAULT_K8S_RESOURCES = {
     "requests": {"cpu": "250m", "memory": "512Mi"},
     "limits": {"cpu": "1", "memory": "2Gi"},
 }
+# Connections the platform provides to every team (team_name NULL), usable from any DAG.
+DEFAULT_PLATFORM_CONN_IDS = "wasb_default"
+# What may follow "<team_env>_" in a team-owned object name.
+OBJECT_SUFFIX_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 
 def _allowed_team_envs() -> set[str]:
     raw = os.environ.get("AIRFLOW_PLATFORM_TEAM_ENVS", "")
     return {t.strip() for t in raw.split(",") if t.strip()}
+
+
+def _platform_conn_ids() -> set[str]:
+    raw = os.environ.get("AIRFLOW_PLATFORM_CONN_IDS", DEFAULT_PLATFORM_CONN_IDS)
+    return {c.strip() for c in raw.split(",") if c.strip()}
 
 
 def _bundle_storage_root() -> Path:
@@ -74,6 +99,55 @@ def dag_policy(dag) -> None:
         )
     if not dag.tags:
         raise AirflowClusterPolicyViolation(f"DAG {dag.dag_id!r}: at least one tag is required")
+
+    problems = _dag_reference_problems(dag, team_env)
+    if problems:
+        raise AirflowClusterPolicyViolation(
+            f"DAG {dag.dag_id!r}: team pools/connections must be named '{team_env}_<name>': "
+            + "; ".join(problems)
+        )
+
+
+def _callbacks(obj) -> list:
+    found = []
+    for attr in ("on_success_callback", "on_failure_callback", "on_retry_callback", "on_execute_callback"):
+        cb = getattr(obj, attr, None)
+        found.extend(cb if isinstance(cb, (list, tuple)) else [cb] if cb else [])
+    return found
+
+
+def _conn_ids(obj) -> list[tuple[str, str]]:
+    """(attribute, value) for every literal *conn_id attribute of an operator or notifier."""
+    attrs = dict(getattr(obj, "__dict__", {}))
+    attrs.update(getattr(obj, "partial_kwargs", None) or {})  # mapped operators
+    return [
+        (k, v)
+        for k, v in attrs.items()
+        # Templated ids are resolved at run time and cannot be checked here.
+        if k.endswith("conn_id") and isinstance(v, str) and v and "{{" not in v
+    ]
+
+
+def _owned_by(name: str, team_env: str) -> bool:
+    prefix = f"{team_env}_"
+    return name.startswith(prefix) and bool(OBJECT_SUFFIX_RE.fullmatch(name[len(prefix) :]))
+
+
+def _dag_reference_problems(dag, team_env: str) -> list[str]:
+    platform_conns = _platform_conn_ids()
+    allowed_pools = {"default_pool", f"default_pool_{team_env}"}
+
+    def bad_conns(owner) -> list[tuple[str, str]]:
+        return [(k, v) for k, v in _conn_ids(owner) if v not in platform_conns and not _owned_by(v, team_env)]
+
+    problems = [f"DAG callback {k}={v!r}" for cb in _callbacks(dag) for k, v in bad_conns(cb)]
+    for task in getattr(dag, "tasks", []):
+        pool = getattr(task, "pool", None) or (getattr(task, "partial_kwargs", None) or {}).get("pool")
+        if pool and pool not in allowed_pools and not _owned_by(pool, team_env):
+            problems.append(f"task {task.task_id!r} pool={pool!r}")
+        for owner in (task, *_callbacks(task)):
+            problems += [f"task {task.task_id!r} {k}={v!r}" for k, v in bad_conns(owner)]
+    return problems
 
 
 def task_policy(task) -> None:
@@ -126,3 +200,72 @@ def _apply_k8s_defaults(task) -> None:
         base.resources = k8s.V1ResourceRequirements(**DEFAULT_K8S_RESOURCES)
     executor_config["pod_override"] = pod_override
     task.executor_config = executor_config
+
+
+# ------------------------------------------------------------ write-time name guard ----
+
+
+class TeamObjectNameError(HTTPException, ValueError):
+    """400 in the REST API/UI (raised during the request's flush); a ValueError elsewhere."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(status_code=400, detail=message)
+
+    def __str__(self) -> str:
+        return self.detail
+
+
+def team_object_name_error(kind: str, name: str | None, team: str | None) -> str | None:
+    """Why a team-owned Variable/Connection/Pool name is not allowed, or None if it is."""
+    if not team:
+        return None  # platform object; the auth manager limits these writes to Admin
+    if kind == "pool" and name == f"default_pool_{team}":
+        return None  # created by `airflow teams create/sync`
+    if not _owned_by(name or "", team):
+        return (
+            f"{kind} {name!r} of team {team!r} must be named '{team}_<name>' "
+            f"(lowercase letters, digits, '_' or '-'), e.g. '{team}_sales_db'"
+        )
+    return None
+
+
+# table -> (name column, kind). Matched on the table name so this module does not import
+# airflow.models while airflow.settings is still initialising.
+_GUARDED_TABLES = {
+    "variable": ("key", "variable"),
+    "connection": ("conn_id", "connection"),
+    "slot_pool": ("pool", "pool"),
+}
+
+
+def _check(table: str | None, name: str | None, team: str | None) -> None:
+    column_kind = _GUARDED_TABLES.get(table or "")
+    if column_kind is None:
+        return
+    error = team_object_name_error(column_kind[1], name, team)
+    if error:
+        raise TeamObjectNameError(error)
+
+
+def _guard_on_init(target, args, kwargs) -> None:
+    # Variable.set() writes with a raw upsert (no flush, so no before_insert), but it first
+    # builds Variable(key=..., team_name=...); checking construction covers that path.
+    table = getattr(getattr(type(target), "__table__", None), "name", None)
+    if table in _GUARDED_TABLES:
+        _check(table, kwargs.get(_GUARDED_TABLES[table][0]), kwargs.get("team_name"))
+
+
+def _guard_on_flush(mapper, connection, target) -> None:
+    # Objects filled in after construction, renames and team changes.
+    table = getattr(mapper.local_table, "name", None)
+    if table in _GUARDED_TABLES:
+        _check(table, getattr(target, _GUARDED_TABLES[table][0], None), getattr(target, "team_name", None))
+
+
+for _event, _fn in (
+    ("init", _guard_on_init),
+    ("before_insert", _guard_on_flush),
+    ("before_update", _guard_on_flush),
+):
+    if not event.contains(Mapper, _event, _fn):
+        event.listen(Mapper, _event, _fn)

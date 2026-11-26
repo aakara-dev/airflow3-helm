@@ -1,0 +1,48 @@
+# Copy to envs/prod.tfvars (gitignored) or provide it to CI, then replace every placeholder.
+# Secrets are NOT set here: pass TF_VAR_postgres_admin_password and TF_VAR_entra_client_secret
+# as protected, masked CI variables.
+environment         = "prod"
+location            = "westeurope"
+resource_group_name = "rg-airflow3-prod"
+tags                = { cost-center = "data-platform", owner = "platform-team" }
+
+aks_name                = "aks-data-prod"
+aks_resource_group_name = "rg-aks-prod"
+acr_name                = "acrdataplatform"
+acr_resource_group_name = "rg-shared"
+
+private_dns_zone_name                = "internal.example.com"
+private_dns_zone_resource_group_name = "rg-dns"
+dns_record_name                      = "airflow3-prod"
+ingress_private_ip                   = "10.10.0.10"
+
+postgres_server_name         = "psql-airflow-prod"
+postgres_resource_group_name = "rg-data-prod"
+postgres_admin_username      = "pgadmin"
+
+entra_client_id = "00000000-0000-0000-0000-00000000e001" # app registration: airflow3-prod
+
+# New resources (globally unique names).
+storage_account_name     = "stairflow3prod"
+storage_replication_type = "GZRS"
+key_vault_name           = "kv-airflow3-prod"
+
+# Firewall for storage and Key Vault. Empty lists with public access = nothing gets through.
+public_network_access_enabled = true
+allowed_ip_ranges             = ["203.0.113.0/24"] # placeholder: GitLab runner egress IPs
+allowed_subnet_ids            = []
+private_endpoint_subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-net-prod/providers/Microsoft.Network/virtualNetworks/vnet-prod/subnets/private-endpoints"
+blob_private_dns_zone_id   = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-dns/providers/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net"
+vault_private_dns_zone_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-dns/providers/Microsoft.Network/privateDnsZones/privatelink.vaultcore.azure.net"
+
+kubernetes_namespace = "airflow3"
+
+# team_env => object ID of the team's DAG-deploy CI principal (writes only dags/<team_env>/).
+team_ci_principals = {
+  cat_prod = "00000000-0000-0000-0000-0000000c00c2"
+  dog_prod = "00000000-0000-0000-0000-0000000d00c2"
+}
+
+create_node_pools  = true
+platform_node_pool = { name = "af3sys", vm_size = "Standard_D4s_v5", min_count = 1, max_count = 3 }
+worker_node_pool   = { name = "af3work", vm_size = "Standard_D8s_v5", min_count = 1, max_count = 10 }

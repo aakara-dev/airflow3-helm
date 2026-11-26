@@ -145,7 +145,9 @@ def test_dag_denied_before_fab_check():
 
 
 def test_view_is_team_aware():
+    # BaseAuthManager.authorize_view only passes team_name to managers whose override accepts it.
+    import inspect
+
     from platform_auth.team_fab_auth_manager import TeamAwareFabAuthManager
 
-    am = TeamAwareFabAuthManager.__new__(TeamAwareFabAuthManager)
-    assert am._is_authorized_view_team_aware
+    assert "team_name" in inspect.signature(TeamAwareFabAuthManager.is_authorized_view).parameters

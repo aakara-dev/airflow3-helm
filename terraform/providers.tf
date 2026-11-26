@@ -20,8 +20,9 @@ terraform {
   backend "azurerm" {}
 }
 
-# Authenticates as the GitLab CI service principal via ARM_CLIENT_ID / ARM_CLIENT_SECRET /
-# ARM_TENANT_ID / ARM_SUBSCRIPTION_ID (protected, masked CI variables).
+# Authenticates as the deployment app registration with GitLab OIDC: ARM_USE_OIDC=true,
+# ARM_OIDC_TOKEN (the job's id_token), ARM_CLIENT_ID / ARM_TENANT_ID / ARM_SUBSCRIPTION_ID.
+# No client secret. Locally, `az login` works through the provider's Azure CLI auth.
 provider "azurerm" {
   features {
     key_vault {
@@ -41,7 +42,7 @@ provider "postgresql" {
   port            = 5432
   database        = "postgres"
   username        = var.postgres_admin_username
-  password        = data.azurerm_key_vault_secret.postgres_admin_password.value
+  password        = var.postgres_admin_password
   sslmode         = "require"
   superuser       = false # Azure Flexible Server admins are not superusers
   connect_timeout = 15

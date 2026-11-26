@@ -14,7 +14,7 @@
 #         branch_subenvs: "develop=dev,release/uat=uat,main=prod"
 #
 # Authentication is secretless: GitLab OIDC (id_tokens) -> federated credential on the team's
-# CI principal (config/teams.yaml ci_principal_ids). Terraform grants that principal write
+# CI principal (team_ci_principals in terraform/envs/<env>.tfvars). Terraform grants it write
 # access ONLY under dags/<team>_<subenv>/ (ABAC). Required protected CI variables in the team
 # repo: AZURE_CLIENT_ID_NONPROD, AZURE_CLIENT_ID_PROD, AZURE_TENANT_ID.
 # The runner must be able to pull platform_image from ACR (DOCKER_AUTH_CONFIG or ACR pull access).
@@ -22,7 +22,7 @@
 spec:
   inputs:
     team:
-      description: Team key from config/teams.yaml (e.g. cat).
+      description: Team key, the part before "_" in the team_env (e.g. cat).
       regex: ^[a-z][a-z0-9]{1,20}$
     platform_image:
       description: Platform image the DAGs are validated against (match what is deployed).

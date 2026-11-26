@@ -1,3 +1,13 @@
+# Allowlist: only what the Dockerfile copies reaches the build context.
+**
+!Dockerfile
+!requirements.txt
+!constraints-3.4.0-python3.12.txt
+!airflow_local_settings.py
+!platform_auth/
+!platform_ci/
+!plugins/
+!tests/
 **/__pycache__
 **/*.pyc
 .pytest_cache

@@ -31,7 +31,8 @@ variable "aks_name" {
 }
 
 variable "aks_resource_group_name" {
-  type = string
+  description = "Resource group of the AKS cluster."
+  type        = string
 }
 
 variable "acr_name" {
@@ -40,7 +41,8 @@ variable "acr_name" {
 }
 
 variable "acr_resource_group_name" {
-  type = string
+  description = "Resource group of the ACR."
+  type        = string
 }
 
 variable "private_dns_zone_name" {
@@ -49,7 +51,8 @@ variable "private_dns_zone_name" {
 }
 
 variable "private_dns_zone_resource_group_name" {
-  type = string
+  description = "Resource group of the UI private DNS zone."
+  type        = string
 }
 
 variable "postgres_server_name" {
@@ -58,7 +61,8 @@ variable "postgres_server_name" {
 }
 
 variable "postgres_resource_group_name" {
-  type = string
+  description = "Resource group of the PG server."
+  type        = string
 }
 
 variable "postgres_admin_username" {
@@ -66,68 +70,22 @@ variable "postgres_admin_username" {
   type        = string
 }
 
-variable "postgres_admin_password_secret_name" {
-  description = "Name of the Key Vault secret holding the PG admin password."
+variable "postgres_admin_password" {
+  description = "PG admin password. Pass as TF_VAR_postgres_admin_password (protected, masked CI variable)."
   type        = string
+  sensitive   = true
 }
 
-variable "key_vault_name" {
-  description = "Existing Key Vault (RBAC mode) that stores Airflow 3 secrets."
-  type        = string
-}
-
-variable "key_vault_resource_group_name" {
-  type = string
-}
-
-# ---------------------------------------------------------------- storage
+# ---------------------------------------------------------------- storage + key vault
 variable "storage_account_name" {
-  description = "Globally unique name, 3-24 lower-case alphanumerics."
+  description = "Globally unique storage account name, 3-24 lower-case alphanumerics."
   type        = string
-  validation {
-    condition     = can(regex("^[a-z0-9]{3,24}$", var.storage_account_name))
-    error_message = "storage_account_name must be 3-24 lower-case alphanumerics."
-  }
 }
 
 variable "storage_replication_type" {
-  type    = string
-  default = "ZRS"
-}
-
-variable "storage_public_network_access_enabled" {
-  description = "Keep true if GitLab runners reach blob storage over the public endpoint (restricted by IP rules)."
-  type        = bool
-  default     = false
-}
-
-variable "storage_allowed_ip_ranges" {
-  description = "Public IP ranges (runner egress) allowed through the storage firewall. Empty = Allow all."
-  type        = list(string)
-  default     = []
-}
-
-variable "storage_allowed_subnet_ids" {
-  description = "Subnets (e.g. AKS node subnet with Microsoft.Storage service endpoint) allowed through the firewall."
-  type        = list(string)
-  default     = []
-}
-
-variable "create_private_endpoint" {
-  description = "Create a blob private endpoint (required when the cluster reaches storage privately)."
-  type        = bool
-  default     = true
-}
-
-variable "private_endpoint_subnet_id" {
-  type    = string
-  default = null
-}
-
-variable "blob_private_dns_zone_id" {
-  description = "Existing privatelink.blob.core.windows.net zone ID for the private endpoint."
+  description = "Storage replication: ZRS for nonprod, GZRS for prod."
   type        = string
-  default     = null
+  default     = "ZRS"
 }
 
 variable "temp_retention_days" {
@@ -142,6 +100,47 @@ variable "logs_retention_days" {
   default     = 90
 }
 
+variable "key_vault_name" {
+  description = "Globally unique name for the new Key Vault holding the Airflow secrets."
+  type        = string
+}
+
+variable "public_network_access_enabled" {
+  description = "Public endpoint on storage and Key Vault, limited to allowed_ip_ranges/allowed_subnet_ids. Keep true if CI runners are not on the VNet."
+  type        = bool
+  default     = false
+}
+
+variable "allowed_ip_ranges" {
+  description = "Public IP ranges (CI runner egress) allowed through the storage and Key Vault firewalls."
+  type        = list(string)
+  default     = []
+}
+
+variable "allowed_subnet_ids" {
+  description = "Subnets (with service endpoints) allowed through the storage and Key Vault firewalls."
+  type        = list(string)
+  default     = []
+}
+
+variable "private_endpoint_subnet_id" {
+  description = "Subnet for the blob and vault private endpoints. Null = no private endpoints."
+  type        = string
+  default     = null
+}
+
+variable "blob_private_dns_zone_id" {
+  description = "Existing privatelink.blob.core.windows.net zone ID (required with private endpoints)."
+  type        = string
+  default     = null
+}
+
+variable "vault_private_dns_zone_id" {
+  description = "Existing privatelink.vaultcore.azure.net zone ID (required with private endpoints)."
+  type        = string
+  default     = null
+}
+
 # ---------------------------------------------------------------- kubernetes / identity
 variable "kubernetes_namespace" {
   description = "Namespace of the Airflow 3 Helm release."
@@ -149,8 +148,8 @@ variable "kubernetes_namespace" {
   default     = "airflow3"
 }
 
-variable "platform_service_accounts" {
-  description = "Chart ServiceAccounts that need Workload Identity (names set explicitly in helm/values-base.yaml)."
+variable "service_accounts" {
+  description = "ServiceAccounts federated to the shared workload identity (names set in helm/values-base.yaml and k8s/)."
   type        = list(string)
   default = [
     "airflow3-scheduler",
@@ -160,24 +159,12 @@ variable "platform_service_accounts" {
     "airflow3-worker",
     "airflow3-worker-k8s",
     "airflow3-migrate-db",
+    "airflow3-secret-sync",
   ]
 }
 
-# The three variables below are generated by scripts/render_team_config.py into
-# build/<env>/terraform.auto.tfvars.json - do not set them by hand.
-variable "team_envs" {
-  description = "Team sub-environments hosted by this instance (from config/teams.yaml)."
-  type        = list(string)
-}
-
-variable "worker_service_accounts" {
-  description = "Per-team Celery worker ServiceAccounts (from config/teams.yaml)."
-  type        = list(string)
-  default     = []
-}
-
 variable "team_ci_principals" {
-  description = "team_env => object ID of that team's DAG-deploy CI principal (from config/teams.yaml)."
+  description = "team_env => object ID of that team's DAG-deploy CI principal (write access only to dags/<team_env>/)."
   type        = map(string)
   default     = {}
 }
@@ -199,10 +186,10 @@ variable "entra_client_id" {
   type        = string
 }
 
-# ---------------------------------------------------------------- secrets
-variable "entra_client_secret_name" {
-  description = "Key Vault secret (created manually) holding the Entra app registration client secret for UI login."
+variable "entra_client_secret" {
+  description = "Client secret of that app registration. Pass as TF_VAR_entra_client_secret (protected, masked CI variable); stored in Key Vault."
   type        = string
+  sensitive   = true
 }
 
 # ---------------------------------------------------------------- dedicated node pools (optional)
@@ -219,8 +206,9 @@ variable "node_pool_subnet_id" {
 }
 
 variable "node_pool_zones" {
-  type    = list(string)
-  default = ["1", "2", "3"]
+  description = "Availability zones for new node pools."
+  type        = list(string)
+  default     = ["1", "2", "3"]
 }
 
 variable "platform_node_pool" {
@@ -239,7 +227,7 @@ variable "platform_node_pool" {
 }
 
 variable "worker_node_pool" {
-  description = "Pool for task execution (Celery worker sets and KubernetesExecutor pods)."
+  description = "Pool for task execution (Celery workers and KubernetesExecutor pods)."
   type = object({
     name      = string
     vm_size   = string

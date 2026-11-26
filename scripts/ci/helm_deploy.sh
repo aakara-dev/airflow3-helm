@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Deploy the shared Airflow 3 release for one environment.
-# Inputs: ENV (nonprod|prod), build/<env>/ from the render + terraform-apply jobs.
+# Inputs: ENV (nonprod|prod), build/<env>/tf-outputs.json + tf-values.yaml (terraform jobs).
+# Order: k8s/ manifests (namespace, ServiceAccounts, Key Vault CSI secret sync) -> bootstrap
+# pre (db migrate + create teams) -> helm release -> bootstrap post (team roles).
 # shellcheck source=scripts/ci/lib.sh
 source "$(dirname "$0")/lib.sh"
 require_env ENV
@@ -28,24 +30,46 @@ kube_context
 az acr repository show --name "${ACR_LOGIN_SERVER%%.*}" --image "airflow3-platform:${TAG}" --output none \
   || die "image airflow3-platform:${TAG} not found in ACR; did build-image run?"
 
-kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# Plain manifests from k8s/. Literal variable list so envsubst touches nothing else.
+WORKLOAD_IDENTITY_CLIENT_ID="$(tf_out workload_identity_client_id)"
+TENANT_ID="$(tf_out tenant_id)"
+SECRET_PREFIX="$(tf_out key_vault_secret_names | jq -er '."fernet-key" | sub("fernet-key$"; "")')"
+export WORKLOAD_IDENTITY_CLIENT_ID TENANT_ID SECRET_PREFIX
+apply_manifest() {
+  # shellcheck disable=SC2016
+  envsubst '${NAMESPACE} ${WORKLOAD_IDENTITY_CLIENT_ID} ${TENANT_ID} ${KEY_VAULT_NAME} ${SECRET_PREFIX}' <"$1" \
+    | kubectl apply -f -
+}
+apply_manifest k8s/namespace.yaml
+apply_manifest k8s/serviceaccounts.yaml
 
-log INFO "syncing secrets from Key Vault ${KEY_VAULT_NAME}"
-kv() { jq -er ".key_vault_secret_names.value[\"${1}\"]" "${OUTPUTS}"; }
-sync_secret airflow3-metadata connection "$(kv metadata-connection)"
-sync_secret airflow3-fernet-key fernet-key "$(kv fernet-key)"
-sync_secret airflow3-api-secret-key api-secret-key "$(kv api-secret-key)"
-sync_secret airflow3-jwt-secret jwt-secret "$(kv jwt-secret)"
-sync_secret airflow3-redis-password password "$(kv redis-password)"
-sync_secret airflow3-broker-url connection "$(kv broker-url)"
-sync_secret airflow3-entra-oidc client-secret "$(kv entra-client-secret)"
+# Secrets: Key Vault -> Kubernetes through the CSI driver; CI never reads secret values.
+kubectl get crd secretproviderclasses.secrets-store.csi.x-k8s.io >/dev/null 2>&1 \
+  || die "Key Vault CSI driver missing: enable the AKS add-on azure-keyvault-secrets-provider"
+apply_manifest k8s/secret-sync.yaml
+kubectl -n "${NAMESPACE}" rollout status deployment/airflow3-secret-sync --timeout=300s \
+  || die "secret sync pod not ready: kubectl -n ${NAMESPACE} describe pod -l app.kubernetes.io/name=airflow3-secret-sync"
+for secret in airflow3-metadata airflow3-fernet-key airflow3-api-secret-key airflow3-jwt-secret \
+  airflow3-redis-password airflow3-broker-url airflow3-entra-oidc; do
+  for _ in $(seq 1 30); do
+    kubectl -n "${NAMESPACE}" get secret "${secret}" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  kubectl -n "${NAMESPACE}" get secret "${secret}" >/dev/null 2>&1 || die "secret ${secret} was not synced from Key Vault"
+done
+log INFO "platform secrets present"
+
 kubectl -n "${NAMESPACE}" get secret airflow3-tls >/dev/null \
   || die "TLS secret airflow3-tls missing in ${NAMESPACE} (cert-manager or pre-provisioned certificate)"
 
 [[ -f "${BUILD}/tf-values.yaml" ]] || die "${BUILD}/tf-values.yaml missing (artifact from render-tf-values)"
 
+# Team list for the bootstrap Job, taken from AIRFLOW_PLATFORM_TEAM_ENVS in values-<env>.yaml.
+TEAMS="$(sed -n 's/^ *AIRFLOW_PLATFORM_TEAM_ENVS: *"\(.*\)" *$/\1/p' "helm/values-${ENV}.yaml" | tr ',' '\n')"
+[[ -n "${TEAMS}" ]] || die "AIRFLOW_PLATFORM_TEAM_ENVS not found in helm/values-${ENV}.yaml"
+log INFO "teams: $(tr '\n' ' ' <<<"${TEAMS}")"
 kubectl -n "${NAMESPACE}" create configmap airflow3-team-bootstrap \
-  --from-file=teams.txt="${BUILD}/teams.txt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  --from-literal=teams.txt="${TEAMS}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 run_bootstrap() {
   local phase="$1" job="airflow3-team-bootstrap-${1}"
@@ -72,7 +96,6 @@ helm upgrade --install "${RELEASE}" apache-airflow/airflow \
   --namespace "${NAMESPACE}" \
   --values helm/values-base.yaml \
   --values "helm/values-${ENV}.yaml" \
-  --values "${BUILD}/team-values.yaml" \
   --values "${BUILD}/tf-values.yaml" \
   --set-string "defaultAirflowTag=${TAG}" \
   --set-file apiServer.apiServerConfig=helm/webserver_config.py \

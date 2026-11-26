@@ -1,7 +1,36 @@
 # prod: one shared instance for cat_prod and dog_prod. HA control plane.
+# TEAMS live in this file; see the header of values-nonprod.yaml for how to add one.
+
 config:
   core:
+    multi_team: "True"
     parallelism: 256
+  dag_processor:
+    # Folded (>-): one line in airflow.cfg, one bundle per line here.
+    dag_bundle_config_list: >-
+      [
+      {"name": "cat_prod", "team_name": "cat_prod", "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "cat_prod/", "refresh_interval": 60}},
+      {"name": "dog_prod", "team_name": "dog_prod", "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "dog_prod/", "refresh_interval": 60}}
+      ]
+
+extraConfigMaps:
+  airflow3-platform-teams:
+    data: |
+      AIRFLOW__CORE__EXECUTOR: "CeleryExecutor,KubernetesExecutor;cat_prod=CeleryExecutor,KubernetesExecutor;dog_prod=CeleryExecutor,KubernetesExecutor"
+      AIRFLOW_PLATFORM_TEAM_ENVS: "cat_prod,dog_prod"
+      AIRFLOW_PLATFORM_AUTH_ROLES_MAPPING: >-
+        {"00000000-0000-0000-0000-00000000a002": ["Admin"],
+         "00000000-0000-0000-0000-0000000c0002": ["User", "team__cat_prod"],
+         "00000000-0000-0000-0000-0000000d0002": ["User", "team__dog_prod"]}
+
+workers:
+  resources:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { cpu: "4", memory: 8Gi }
+  celery:
+    sets:
+      - { name: cat-prod, queue: cat_prod, serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 1, maxReplicaCount: 10 } }
+      - { name: dog-prod, queue: dog_prod, serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 1, maxReplicaCount: 10 } }
 
 scheduler:
   replicas: 2
@@ -14,11 +43,6 @@ apiServer:
   resources:
     requests: { cpu: "1", memory: 2Gi }
     limits: { cpu: "2", memory: 4Gi }
-
-workers:
-  resources:
-    requests: { cpu: "1", memory: 2Gi }
-    limits: { cpu: "4", memory: 8Gi }
 
 redis:
   resources:

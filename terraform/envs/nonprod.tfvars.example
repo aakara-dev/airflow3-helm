@@ -1,0 +1,47 @@
+# Copy to envs/nonprod.tfvars (gitignored) or provide it to CI, then replace every placeholder.
+# Secrets are NOT set here: pass TF_VAR_postgres_admin_password and TF_VAR_entra_client_secret
+# as protected, masked CI variables.
+environment         = "nonprod"
+location            = "westeurope"
+resource_group_name = "rg-airflow3-nonprod"
+tags                = { cost-center = "data-platform", owner = "platform-team" }
+
+aks_name                = "aks-data-nonprod"
+aks_resource_group_name = "rg-aks-nonprod"
+acr_name                = "acrdataplatform"
+acr_resource_group_name = "rg-shared"
+
+private_dns_zone_name                = "internal.example.com"
+private_dns_zone_resource_group_name = "rg-dns"
+dns_record_name                      = "airflow3-nonprod"
+ingress_private_ip                   = "10.10.0.10"
+
+postgres_server_name         = "psql-airflow-nonprod"
+postgres_resource_group_name = "rg-data-nonprod"
+postgres_admin_username      = "pgadmin"
+
+entra_client_id = "00000000-0000-0000-0000-00000000e001" # app registration: airflow3-nonprod
+
+# New resources (globally unique names).
+storage_account_name     = "stairflow3nonprod"
+storage_replication_type = "ZRS"
+key_vault_name           = "kv-airflow3-nonprod"
+
+# Firewall for storage and Key Vault. Empty lists with public access = nothing gets through.
+public_network_access_enabled = true
+allowed_ip_ranges             = ["203.0.113.0/24"] # placeholder: GitLab runner egress IPs
+allowed_subnet_ids            = []
+private_endpoint_subnet_id = null # nonprod: public endpoints limited by the firewall rules
+
+kubernetes_namespace = "airflow3"
+
+# team_env => object ID of the team's DAG-deploy CI principal (writes only dags/<team_env>/).
+team_ci_principals = {
+  cat_dev = "00000000-0000-0000-0000-0000000c00c1"
+  cat_uat = "00000000-0000-0000-0000-0000000c00c1"
+  dog_dev = "00000000-0000-0000-0000-0000000d00c1"
+}
+
+create_node_pools  = true
+platform_node_pool = { name = "af3sys", vm_size = "Standard_D4s_v5", min_count = 1, max_count = 3 }
+worker_node_pool   = { name = "af3work", vm_size = "Standard_D8s_v5", min_count = 1, max_count = 10 }

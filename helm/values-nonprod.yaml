@@ -1,7 +1,60 @@
 # nonprod: one shared instance for cat_dev, cat_uat, dog_dev, dog_intg, dog_uat, fox_dev.
+#
+# TEAMS live in this file. An Airflow "team" is <team>_<subenv>, e.g. cat_dev. To add one:
+#   1. bundle in config.dag_processor.dag_bundle_config_list (dags/<team_env>/ prefix)
+#   2. executor entry in AIRFLOW__CORE__EXECUTOR and the name in AIRFLOW_PLATFORM_TEAM_ENVS
+#   3. Entra group -> team__<team_env> role in AIRFLOW_PLATFORM_AUTH_ROLES_MAPPING
+#   4. a Celery worker set listening on queue <team_env>
+# The deploy creates the Airflow team and its team__<team_env> role (helm/bootstrap/).
+# Placeholder group IDs (00000000-...) must be replaced with real Entra group object IDs.
+
 config:
   core:
+    multi_team: "True"
     parallelism: 128
+  dag_processor:
+    # One WasbDagBundle per team_env: what the team's CI uploads to dags/<team_env>/.
+    # team_name ties the bundle's DAGs to the team for UI/API visibility.
+    # Folded (>-): one line in airflow.cfg, one bundle per line here.
+    dag_bundle_config_list: >-
+      [
+      {"name": "cat_dev",  "team_name": "cat_dev",  "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "cat_dev/",  "refresh_interval": 60}},
+      {"name": "cat_uat",  "team_name": "cat_uat",  "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "cat_uat/",  "refresh_interval": 60}},
+      {"name": "dog_dev",  "team_name": "dog_dev",  "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "dog_dev/",  "refresh_interval": 60}},
+      {"name": "dog_intg", "team_name": "dog_intg", "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "dog_intg/", "refresh_interval": 60}},
+      {"name": "dog_uat",  "team_name": "dog_uat",  "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "dog_uat/",  "refresh_interval": 60}},
+      {"name": "fox_dev",  "team_name": "fox_dev",  "classpath": "airflow.providers.microsoft.azure.bundles.wasb.WasbDagBundle", "kwargs": {"wasb_conn_id": "wasb_default", "container_name": "dags", "prefix": "fox_dev/",  "refresh_interval": 60}}
+      ]
+
+# Platform env for every Airflow pod (helm/values-base.yaml extraEnvFrom).
+extraConfigMaps:
+  airflow3-platform-teams:
+    data: |
+      # Per-team executors; the first of each list is that team's default. Delivered as env
+      # because chart 1.22.0's schema rejects ';team=' in `executor`.
+      AIRFLOW__CORE__EXECUTOR: "CeleryExecutor,KubernetesExecutor;cat_dev=CeleryExecutor,KubernetesExecutor;cat_uat=CeleryExecutor,KubernetesExecutor;dog_dev=KubernetesExecutor,CeleryExecutor;dog_intg=CeleryExecutor,KubernetesExecutor;dog_uat=CeleryExecutor,KubernetesExecutor;fox_dev=CeleryExecutor,KubernetesExecutor"
+      # Teams the DAG policy accepts (DAG IDs must start with <team_env>_).
+      AIRFLOW_PLATFORM_TEAM_ENVS: "cat_dev,cat_uat,dog_dev,dog_intg,dog_uat,fox_dev"
+      # Entra group object ID -> FAB roles. team__<team_env> decides which team's DAGs,
+      # connections, variables and pools a user sees; the base role (User/Viewer/Op) decides
+      # what they may do with them. Admin sees everything.
+      AIRFLOW_PLATFORM_AUTH_ROLES_MAPPING: >-
+        {"00000000-0000-0000-0000-00000000a001": ["Admin"],
+         "00000000-0000-0000-0000-0000000c0001": ["User", "team__cat_dev", "team__cat_uat"],
+         "00000000-0000-0000-0000-0000000d0001": ["User", "team__dog_dev", "team__dog_intg", "team__dog_uat"],
+         "00000000-0000-0000-0000-0000000f0001": ["User", "team__fox_dev"]}
+
+# One Celery worker set per team_env on its own queue (task_policy forces queue = team_env),
+# scaled by KEDA from 0. All sets share the airflow3-worker ServiceAccount (k8s/serviceaccounts.yaml).
+workers:
+  celery:
+    sets:
+      - { name: cat-dev,  queue: cat_dev,  serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 0, maxReplicaCount: 5 } }
+      - { name: cat-uat,  queue: cat_uat,  serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 0, maxReplicaCount: 5 } }
+      - { name: dog-dev,  queue: dog_dev,  serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 0, maxReplicaCount: 5 } }
+      - { name: dog-intg, queue: dog_intg, serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 0, maxReplicaCount: 5 } }
+      - { name: dog-uat,  queue: dog_uat,  serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 0, maxReplicaCount: 5 } }
+      - { name: fox-dev,  queue: fox_dev,  serviceAccount: { create: false }, labels: { azure.workload.identity/use: "true" }, keda: { enabled: true, minReplicaCount: 0, maxReplicaCount: 5 } }
 
 # If terraform create_node_pools = false, replace the nodeSelector/tolerations in
 # values-base.yaml with the labels of an existing pool here.

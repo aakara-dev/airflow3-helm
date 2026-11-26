@@ -23,13 +23,3 @@ data "azurerm_postgresql_flexible_server" "this" {
   name                = var.postgres_server_name
   resource_group_name = var.postgres_resource_group_name
 }
-
-data "azurerm_key_vault" "this" {
-  name                = var.key_vault_name
-  resource_group_name = var.key_vault_resource_group_name
-}
-
-data "azurerm_key_vault_secret" "postgres_admin_password" {
-  name         = var.postgres_admin_password_secret_name
-  key_vault_id = data.azurerm_key_vault.this.id
-}

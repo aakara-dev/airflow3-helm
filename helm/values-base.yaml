@@ -1,5 +1,5 @@
 # Shared Airflow 3.4 platform - base values for chart apache-airflow/airflow 1.22.0.
-# Layering (CI): values-base.yaml -> values-<env>.yaml -> build/<env>/team-values.yaml
+# Layering (CI): values-base.yaml -> values-<env>.yaml (teams) -> build/<env>/tf-values.yaml
 #                -> build/<env>/tf-values.yaml (Terraform outputs) -> --set images.airflow.*
 # Keys verified with: helm show values apache-airflow/airflow --version 1.22.0
 
@@ -23,11 +23,11 @@ airflowLocalSettings: ""
 
 # Chart-level executor list decides which components are deployed (Celery workers + pod
 # template). The per-team executor string with ';team=' syntax is not accepted by the chart's
-# schema, so it is set in config.core.executor by the rendered team-values.yaml.
+# schema, so it is set as AIRFLOW__CORE__EXECUTOR in values-<env>.yaml (extraConfigMaps).
 executor: "CeleryExecutor,KubernetesExecutor"
 
 # ---------------------------------------------------------------- secrets (no plaintext)
-# All created by the helm-deploy CI job from Key Vault before `helm upgrade`.
+# Synced from Key Vault by the CSI driver (k8s/secret-sync.yaml) before `helm upgrade`.
 data:
   metadataSecretName: airflow3-metadata # key: connection
   brokerUrlSecretName: airflow3-broker-url # key: connection
@@ -65,7 +65,7 @@ env:
   # back to DefaultAzureCredential, which reads the AZURE_* env injected by the WI webhook.
   - name: AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID
     value: wasb_default
-# Team list + FAB role mapping, rendered from config/teams.yaml into extraConfigMaps.
+# Executors, team list and FAB role mapping: extraConfigMaps in values-<env>.yaml.
 extraEnvFrom: |
   - configMapRef:
       name: airflow3-platform-teams
@@ -76,6 +76,9 @@ config:
     load_examples: "False"
     max_active_tasks_per_dag: 32
     parallelism: 256
+  secrets:
+    # The secrets cache is not team-scoped in multi-team mode (3.4.0 security notice).
+    use_cache: "False"
   dag_processor:
     dag_bundle_storage_path: /opt/airflow/dag_bundles
     refresh_interval: 60
@@ -196,7 +199,7 @@ workers:
     requests: { cpu: 500m, memory: 1Gi }
     limits: { cpu: "2", memory: 4Gi }
   celery:
-    # No shared default worker: each team_env gets its own set (rendered from teams.yaml)
+    # No shared default worker: each team_env gets its own set (values-<env>.yaml)
     # listening only on its own queue, forced by task_policy in airflow_local_settings.py.
     enableDefault: false
     persistence:

@@ -1,0 +1,7 @@
+# Applied by scripts/ci/helm_deploy.sh (envsubst: NAMESPACE).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: airflow3

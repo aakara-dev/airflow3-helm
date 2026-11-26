@@ -3,9 +3,12 @@
 # Promotion: develop -> nonprod (automatic); main -> prod (manual gates on apply + deploy).
 # Merge requests run validation only (protected Azure credentials are not exposed to them).
 #
-# Required CI/CD variables (Settings > CI/CD > Variables; protected + masked, scoped per environment):
-#   ARM_CLIENT_ID, ARM_CLIENT_SECRET, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID   existing deployment SP
-#   ACR_NAME                                                               existing ACR (short name)
+# Required CI/CD variables (Settings > CI/CD > Variables; protected, scoped per environment):
+#   ARM_CLIENT_ID, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID   deployment app registration (identifiers)
+#   ACR_NAME                                            existing ACR (short name)
+#   TF_VAR_postgres_admin_password, TF_VAR_entra_client_secret   masked secrets for Terraform
+# Azure auth is secretless: each job's GitLab OIDC id_token (GITLAB_OIDC_TOKEN) is trusted by
+# federated credentials on the app registration for this project's develop and main branches.
 
 workflow:
   rules:
@@ -25,10 +28,12 @@ stages:
 
 variables:
   GIT_DEPTH: "0" # image tag uses `git log -- docker/`
-  TF_IMAGE: hashicorp/terraform:1.17.2
-  AZ_IMAGE: mcr.microsoft.com/azure-cli:2.93.0
+  # Tool images pinned by digest (tag kept for readability). Bump tag and digest together.
+  TF_IMAGE: hashicorp/terraform:1.17.2@sha256:6e9c1e647c31a960dc9b59e13272f9111d90010c10b717f77ffb324767660475
+  AZ_IMAGE: mcr.microsoft.com/azure-cli:2.93.0@sha256:cf40cc2f8895161698cfb16aec989c60250e66c105b57752b30a20d87d515963
   PY_IMAGE: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
-  SHELLCHECK_IMAGE: koalaman/shellcheck-alpine:v0.11.0
+  SHELLCHECK_IMAGE: koalaman/shellcheck-alpine:v0.11.0@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002
+  HADOLINT_IMAGE: hadolint/hadolint:v2.12.0@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e
   UV_VERSION: "0.12.5"
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
@@ -44,17 +49,28 @@ variables:
     - pip install --no-cache-dir --quiet "uv==${UV_VERSION}"
     - uv sync --frozen --quiet
 
+.oidc:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: api://AzureADTokenExchange
+
 .az:
+  extends: .oidc
   image: $AZ_IMAGE
   before_script:
     - tdnf install -y --quiet gettext git tar gzip >/dev/null
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
 
 .terraform:
+  extends: .oidc
   image:
     name: $TF_IMAGE
     entrypoint: [""]
+  variables:
+    ARM_USE_OIDC: "true"
   before_script:
+    # Read by the azurerm backend and provider (verified for azurerm 4.81.0).
+    - export ARM_OIDC_TOKEN="${GITLAB_OIDC_TOKEN}"
     - cd terraform
     - terraform init -backend-config="envs/${ENV}.backend.hcl"
 
@@ -67,14 +83,6 @@ validate:python:
     - uv run ruff check .
     - uv run ruff format --check .
     - uv run pytest
-    - uv run scripts/render_team_config.py --env nonprod --check
-    - uv run scripts/render_team_config.py --env prod --check
-    # Rendered team config is consumed by terraform-plan (tfvars) and helm-deploy (values).
-    - uv run scripts/render_team_config.py --env nonprod
-    - uv run scripts/render_team_config.py --env prod
-  artifacts:
-    paths: [build/]
-    expire_in: 7 days
 
 validate:shell:
   stage: validate
@@ -83,6 +91,14 @@ validate:shell:
     entrypoint: [""]
   script:
     - shellcheck -x -P SCRIPTDIR -s bash scripts/ci/*.sh
+
+validate:docker:
+  stage: validate
+  image:
+    name: $HADOLINT_IMAGE
+    entrypoint: [""]
+  script:
+    - hadolint docker/Dockerfile
 
 validate:terraform:
   stage: validate
@@ -97,7 +113,6 @@ validate:terraform:
 validate:helm:
   extends: .python
   stage: validate
-  needs: ["validate:python"]
   script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
     - bash -c 'source scripts/ci/lib.sh && install_helm'
@@ -106,10 +121,11 @@ validate:helm:
     - |
       set -euo pipefail
       for env in nonprod prod; do
+        mkdir -p "build/${env}"
         uv run scripts/tf_outputs_to_values.py scripts/tests/fixtures/tf-outputs.sample.json "build/${env}/tf-values.ci.yaml"
         args=(--namespace airflow3
               -f helm/values-base.yaml -f "helm/values-${env}.yaml"
-              -f "build/${env}/team-values.yaml" -f "build/${env}/tf-values.ci.yaml"
+              -f "build/${env}/tf-values.ci.yaml"
               --set-string defaultAirflowTag=ci --set-file apiServer.apiServerConfig=helm/webserver_config.py)
         helm lint /tmp/chart/airflow "${args[@]}"
         helm template airflow3 /tmp/chart/airflow "${args[@]}" > "build/${env}/rendered.yaml"
@@ -134,7 +150,7 @@ terraform-plan:
   needs: ["validate:python", "validate:terraform"]
   resource_group: airflow3-$ENV
   script:
-    - terraform plan -var-file="envs/${ENV}.tfvars" -var-file="../build/${ENV}/terraform.auto.tfvars.json" -out=tfplan
+    - terraform plan -var-file="envs/${ENV}.tfvars" -out=tfplan
     - terraform show -no-color tfplan > tfplan.txt
   artifacts:
     # The binary plan can contain sensitive values (generated secrets): restrict and expire.
@@ -157,6 +173,7 @@ terraform-apply:
   script:
     - terraform apply -auto-approve tfplan
     # Outputs are identifiers only (no secrets); helm-deploy reads them.
+    - mkdir -p "../build/${ENV}"
     - terraform output -json > "../build/${ENV}/tf-outputs.json"
   artifacts:
     paths: ["build/${ENV}/tf-outputs.json"]

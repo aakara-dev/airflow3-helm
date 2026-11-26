@@ -29,9 +29,9 @@ def test_platform_identity_on_control_plane_only():
     v = t.build_values(OUTPUTS)
     for comp in t.SA_COMPONENTS:
         assert v[comp]["serviceAccount"]["annotations"][t.WI_ANNOTATION] == PLATFORM_ID
-    # Workers and task pods must never inherit the platform identity.
-    assert "workers" not in v
-    assert "migrateDatabaseJob" not in v
+    # Nothing that runs team code may inherit the platform identity.
+    for comp in ("workers", "dagProcessor", "triggerer", "migrateDatabaseJob"):
+        assert comp not in v
 
 
 def test_worker_sets_get_their_team_identity(team_values):

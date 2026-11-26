@@ -220,9 +220,11 @@ def worker_sets(envs: list[dict]) -> list[dict]:
                 "queue": e["team_env"],
                 "serviceAccount": {"name": worker_sa_name(e["team_env"])},
                 # Set items replace (not merge) workers.labels, so repeat the WI label here.
+                # team + executor labels select the team's NetworkPolicies (helm/airflow-team).
                 "labels": {
                     "azure.workload.identity/use": "true",
                     "airflow3.platform/team": e["team_env"],
+                    "airflow3.platform/executor": "celery",
                 },
                 "keda": {
                     "enabled": True,

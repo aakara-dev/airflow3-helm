@@ -31,12 +31,14 @@ templates/team-dag-deploy.gitlab-ci.yml   reusable pipeline for team DAG repos
 
 | Layer | Mechanism |
 |---|---|
-| DAG code | One `WasbDagBundle` per team, named after the team, reading only `dags/<team_env>/`. The team's CI identity may write only under that prefix (ABAC condition). |
+| DAG code | One `WasbDagBundle` per team, named after the team, reading only `dags/<team_env>/`. The team's CI identity may write only under that prefix (ABAC condition). Each team_env has its own dag-processor (`--bundle-name`) and triggerer (`--team-name`) from `helm/airflow-team`, running under the team's identity, so parse-time and trigger code never runs alongside another team's. |
 | DAG IDs | `dag_policy` requires `<team_env>_` as the prefix. The team is taken from the bundle path, so a team cannot register DAG IDs in another team's namespace. |
 | UI / REST API | `TeamAwareFabAuthManager` (`docker/platform_auth/`). It runs FAB's normal permission check and also requires membership of the resource's team. Membership comes from FAB roles `team__<team_env>`, which are mapped from Entra groups at every login. List endpoints for DAGs, Connections, Variables and Pools only return the caller's teams plus platform rows. Only `Admin` may create, change or delete platform (team-less) Connections, Variables and Pools. |
 | Object names | Team Connections, Variables and Pools must be named `<team_env>_<name>` (lowercase, digits, `_`, `-`). ORM hooks in `airflow_local_settings.py` reject anything else with HTTP 400 from the UI/API, and with an error from the CLI. At parse time, `dag_policy` rejects tasks and callbacks that reference another team's `*conn_id` or pool. Allowed exceptions: `default_pool`, `default_pool_<team_env>`, and platform connections listed in `AIRFLOW_PLATFORM_CONN_IDS` (default `wasb_default`). |
 | Execution | Each team gets its own Celery worker set on its own queue, scaled by KEDA from 0. `task_policy` forces `task.queue = <team_env>`. Heavy tasks use `executor="KubernetesExecutor"` and run in their own pod. |
 | Azure storage | Each team_env's Celery workers and KubernetesExecutor pods run under its own managed identity (`terraform/identity.tf`). ABAC conditions limit that identity to read `dags/<team_env>/` and read/write `logs/task-logs/dag_id=<team_env>_*` and `temp/<team_env>/`. KubernetesExecutor pods use a per-team pod template (`helm/airflow-team`) without metadata-DB or Fernet credentials. Only the Key Vault CSI sync pod can read Airflow secrets. |
+| Network | NetworkPolicies from the chart, plus per-team policies (`helm/airflow-team/templates/networkpolicy.yaml`). Team pods accept traffic only from their own team and the API server. Team task pods (Celery and KubernetesExecutor) can reach only DNS, the Execution API, StatsD and HTTPS; Celery workers can also reach Redis. No rule admits the metadata DB: Celery results live in Redis db 1. |
+| Pods | `pod_mutation_hook` re-applies these to every launched pod, whatever `executor_config` asked for: the team's ServiceAccount and labels, the worker pool, no hostPath, no privileges and no host namespaces. Chart and team pods run non-root with RuntimeDefault seccomp and no capabilities. The namespace warns and audits on PSA `restricted` and enforces `baseline`. |
 | Resources | Default limits for KubernetesExecutor pods, a namespace `ResourceQuota` and `LimitRange`, and per-set KEDA maximums. |
 
 ## Prerequisites (one time, per environment)
@@ -45,7 +47,9 @@ templates/team-dag-deploy.gitlab-ci.yml   reusable pipeline for team DAG repos
    - OIDC issuer and Workload Identity enabled.
    - The Key Vault CSI add-on: `az aks enable-addons --addons azure-keyvault-secrets-provider -n <aks> -g <rg>`. Platform secrets reach the cluster only through it (`helm/platform/secret-sync.yaml`), and the deploy job stops if it is missing.
    - The KEDA add-on (or KEDA) installed; it provides the `ScaledObject` CRDs.
-   - An internal ingress controller (class `nginx-internal`) with a private IP. That IP goes into `ingress_private_ip`.
+   - An internal ingress controller (class `nginx-internal`) with a private IP. That IP goes into `ingress_private_ip`. Set its namespace in `apiServer.networkPolicy.ingress.from` in `helm/values-base.yaml` (placeholder `ingress-nginx-internal`), otherwise the API server NetworkPolicy blocks the UI.
+   - A CNI that enforces NetworkPolicy (Azure CNI with Azure or Cilium network policy, or Calico).
+   - Prod with private storage: set the private endpoint subnet in `networkPolicy.platformCidrs` in `helm/airflow-team/values-prod.yaml` (placeholder `10.255.255.0/27`).
 2. **Key Vault** (RBAC mode) must already contain:
    - The PG admin password, named by `postgres_admin_password_secret_name`.
    - The Entra app client secret, named by `entra_client_secret_name`.
@@ -105,7 +109,18 @@ helm template airflow3 apache-airflow/airflow --version 1.22.0 -n airflow3 \
 
 ### Add a team or sub-environment
 1. Add it to `config/teams.yaml`, then run `uv run scripts/render_team_config.py --env nonprod --check`.
-2. Merge to `develop`. Terraform creates the team_env's runtime identity, which has ABAC-scoped access to `dags/<team_env>/`, `logs/task-logs/dag_id=<team_env>_*` and `temp/<team_env>/`, plus its CI identity. The deploy creates the team, its bundle, its worker set, its role and its `helm/airflow-team` release (KubernetesExecutor ServiceAccount and pod template).
+2. Merge to `develop`. Terraform creates the team_env's runtime identity, which has ABAC-scoped access to `dags/<team_env>/`, `logs/task-logs/dag_id=<team_env>_*` and `temp/<team_env>/`, plus its CI identity. The deploy creates the team, its bundle, its worker set, its role and its `helm/airflow-team` release `airflow3-<team-env>`: dag-processor, triggerer, KubernetesExecutor ServiceAccount and pod template, and NetworkPolicies.
+
+### Remove a team or sub-environment
+Destructive for that team; get a second reviewer.
+1. Delete it from `config/teams.yaml` and merge. Terraform removes its identities and role assignments. The next deploy no longer renders its bundle, worker set or executor section.
+2. Remove its per-team release and its Airflow team, which the deploy does not delete:
+   ```bash
+   helm -n airflow3 uninstall airflow3-<team-env>
+   kubectl -n airflow3 exec deploy/airflow3-scheduler -c scheduler -- airflow teams delete <team_env>
+   ```
+   Scoped dag-processors never deactivate bundles. If the team's DAGs still show as active, pause or delete them as Admin.
+3. Its blobs (`dags/<team_env>/`, logs, temp) stay until the lifecycle rules expire them, or until you delete them.
 3. The team adds the CI template to its repo with `ci_client_ids` and `tenant_id` from `terraform output team_ci` (see the header of `templates/team-dag-deploy.gitlab-ci.yml`).
 
 ### Roll back a release
@@ -120,7 +135,7 @@ Blob soft delete keeps deleted blobs for 7 days. In the portal, open the `dags` 
 
 ### A team's DAGs do not show up
 ```bash
-kubectl -n airflow3 logs deploy/airflow3-dag-processor -c dag-processor --tail=200 | grep -i <team_env>
+kubectl -n airflow3 logs deploy/airflow3-dp-<team-env> -c dag-processor --tail=200
 kubectl -n airflow3 exec deploy/airflow3-scheduler -c scheduler -- airflow dags list-import-errors -B <team_env>
 ```
 The usual cause is a cluster policy violation, e.g. `must be prefixed with '<team_env>_'`.
@@ -128,7 +143,9 @@ The usual cause is a cluster policy violation, e.g. `must be prefixed with '<tea
 ## Known limitations
 
 - **Multi-team is experimental in Airflow 3.4.** FAB is not on the list of multi-team auth managers. `TeamAwareFabAuthManager` fills that gap, was checked against Airflow 3.4.0 / FAB 3.10.2, and must be re-checked on every Airflow or FAB upgrade.
-- **The shared control plane still uses one platform identity.** Team tasks (Celery worker sets and KubernetesExecutor pods) run under their team_env's own identity, and ABAC confines it to that team's DAG, log and temp prefixes. The shared dag-processor and triggerer, however, run every team's parse-time and trigger code under the platform identity, which reads all DAGs and writes all logs. Per-team dag-processors and triggerers remove this gap.
+- **Per-team dag-processors and triggerers hold metadata-DB credentials and the Fernet key** (Airflow 3.4 requires it for those components). They run only their own team's code, but team parse-time or trigger code could read those values. Task pods never get them.
+- **Celery workers still receive the DB URL and Fernet key in env** (the chart's standard worker env). NetworkPolicy blocks the DB from them, so the values are unusable there, but they are visible to task code.
+- **A removed team's bundle is not deactivated automatically**: scoped dag-processors never deactivate bundles. See the offboarding steps in the runbook.
 - **Platform secrets live in Kubernetes Secrets** (synced by the Key Vault CSI driver). Control-plane pods mount them as env vars; team task pods do not get them. After rotating a secret in Key Vault, restart the consuming deployments once the CSI rotation poll has refreshed the Secret.
 - **`wasb_default` is a global connection** (environment-provided, `team_name` NULL), so every team can use it. It holds no credentials: it authenticates as the pod's own Workload Identity, so ABAC limits it to the caller's team prefixes.
 - **The ABAC condition limits team CI writes and deletes, not reads.** `List Blobs` cannot be filtered by blob path.

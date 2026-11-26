@@ -137,7 +137,8 @@ validate:helm:
         # Per-team releases: one per team_env.
         : > "build/${env}/rendered-teams.yaml"
         while IFS= read -r team_env; do
-          team_args=(--namespace airflow3 -f helm/airflow-team/values.yaml -f "build/${env}/team-chart-values.ci.yaml"
+          team_args=(--namespace airflow3 -f helm/airflow-team/values.yaml -f "helm/airflow-team/values-${env}.yaml"
+                     -f "build/${env}/team-chart-values.ci.yaml"
                      --set-string "teamEnv=${team_env}" --set-string image.tag=ci)
           helm lint helm/airflow-team "${team_args[@]}"
           helm template "airflow3-${team_env//_/-}" helm/airflow-team "${team_args[@]}" >> "build/${env}/rendered-teams.yaml"

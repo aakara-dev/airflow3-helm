@@ -22,32 +22,28 @@ data:
         component: worker
         release: {{ .Values.airflowRelease }}
         airflow3.platform/team: {{ $team }}
+        airflow3.platform/executor: kubernetes
         azure.workload.identity/use: "true"
       annotations:
         cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     spec:
       serviceAccountName: {{ include "team.serviceAccount" . }}
       automountServiceAccountToken: false
+      priorityClassName: {{ .Values.priorityClassNames.task }}
       restartPolicy: Never
       terminationGracePeriodSeconds: {{ .Values.task.terminationGracePeriodSeconds }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 50000
-        fsGroup: 0
-        seccompProfile:
-          type: RuntimeDefault
+        {{- include "team.podSecurity" . | nindent 8 }}
       nodeSelector:
         {{- toYaml .Values.task.nodeSelector | nindent 8 }}
       tolerations:
         {{- toYaml .Values.task.tolerations | nindent 8 }}
       containers:
         - name: base
-          image: {{ printf "%s:%s" (required "image.repository is required" .Values.image.repository) (required "image.tag is required" .Values.image.tag) }}
+          image: {{ include "team.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- include "team.containerSecurity" . | nindent 12 }}
           envFrom:
             - configMapRef:
                 name: {{ .Values.platformConfigMap }}

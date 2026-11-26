@@ -230,4 +230,4 @@ def test_orm_attributes_set_after_construction_rejected(db):
 
 
 def test_only_policies_are_public():
-    assert set(pol.__all__) == {"dag_policy", "task_policy"}
+    assert set(pol.__all__) == {"dag_policy", "pod_mutation_hook", "task_policy"}

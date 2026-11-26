@@ -21,6 +21,52 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+# Kubernetes Secrets synced from Key Vault (helm/platform/secret-sync.yaml); same names as
+# helm/values-base.yaml. Only the dag-processor and triggerer mount them.
+secrets:
+  metadata: airflow3-metadata
+  fernetKey: airflow3-fernet-key
+  apiSecretKey: airflow3-api-secret-key
+
+# PriorityClasses from helm/platform/namespace.yaml.
+priorityClassNames:
+  core: airflow3-core
+  task: airflow3-task
+
+# dag-processor and triggerer run on the platform pool, like the rest of the control plane.
+controlPlane:
+  nodeSelector:
+    airflow3.platform/pool: platform
+  tolerations:
+    - key: airflow3.platform/pool
+      operator: Equal
+      value: platform
+      effect: NoSchedule
+
+# Parses only this team_env's bundle. One replica: a bundle must have a single processor.
+dagProcessor:
+  enabled: true
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { cpu: "2", memory: 2Gi }
+
+triggerer:
+  enabled: true
+  replicas: 1
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+networkPolicy:
+  enabled: true
+  # Private endpoint subnet(s) of the platform storage account. Required when blob access is
+  # private (create_private_endpoint = true), otherwise task pods cannot reach storage.
+  platformCidrs: []
+  # Extra egress for this team's task pods (databases, APIs), as NetworkPolicy egress rules:
+  #  - to: [{ ipBlock: { cidr: 10.20.0.0/24 } }]
+  #    ports: [{ port: 1521, protocol: TCP }]
+  extraEgress: []
+
 # KubernetesExecutor task pods of this team. Mirrors workers.* in helm/values-base.yaml.
 task:
   resources:

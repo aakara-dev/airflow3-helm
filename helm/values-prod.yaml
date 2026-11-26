@@ -3,11 +3,8 @@ config:
   core:
     parallelism: 256
 
+# dag-processor and triggerer run per team_env: see helm/airflow-team/values-prod.yaml.
 scheduler:
-  replicas: 2
-dagProcessor:
-  replicas: 2
-triggerer:
   replicas: 2
 apiServer:
   replicas: 2

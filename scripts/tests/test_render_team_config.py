@@ -61,7 +61,11 @@ def test_worker_sets_per_celery_team(data):
     assert sets["cat-dev"]["queue"] == "cat_dev"
     assert sets["cat-dev"]["serviceAccount"]["name"] == "airflow3-worker-cat-dev"
     assert sets["cat-dev"]["keda"]["enabled"] is True
-    assert sets["cat-dev"]["labels"]["azure.workload.identity/use"] == "true"
+    assert sets["cat-dev"]["labels"] == {
+        "azure.workload.identity/use": "true",
+        "airflow3.platform/team": "cat_dev",
+        "airflow3.platform/executor": "celery",
+    }
 
 
 def test_roles_mapping(data):

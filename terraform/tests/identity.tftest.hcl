@@ -134,8 +134,13 @@ run "per_team_identities" {
   }
 
   assert {
-    condition     = toset([for f in azurerm_federated_identity_credential.platform : f.name]) == toset(["airflow3-scheduler", "airflow3-dag-processor", "airflow3-api-server", "airflow3-triggerer"])
-    error_message = "platform identity must federate only the control-plane ServiceAccounts"
+    condition     = toset([for f in azurerm_federated_identity_credential.platform : f.name]) == toset(["airflow3-scheduler", "airflow3-api-server"])
+    error_message = "platform identity must federate only the scheduler and api-server (no component that runs team code)"
+  }
+
+  assert {
+    condition     = azurerm_role_assignment.platform_logs.role_definition_name == "Storage Blob Data Reader"
+    error_message = "platform identity must only read logs"
   }
 }
 
@@ -173,7 +178,7 @@ run "only_secret_sync_reads_key_vault" {
   command = apply
 
   assert {
-    condition     = toset(keys(azurerm_role_assignment.secret_sync_kv)) == toset(["metadata-connection", "fernet-key", "api-secret-key", "jwt-secret", "redis-password", "broker-url", "entra-client-secret"])
+    condition     = toset(keys(azurerm_role_assignment.secret_sync_kv)) == toset(["metadata-connection", "fernet-key", "api-secret-key", "jwt-secret", "redis-password", "broker-url", "result-backend-url", "entra-client-secret"])
     error_message = "secret-sync must be granted exactly the synced secrets"
   }
 
@@ -184,7 +189,7 @@ run "only_secret_sync_reads_key_vault" {
 
   assert {
     condition = alltrue([
-      for r in [azurerm_role_assignment.platform_dags, azurerm_role_assignment.platform_logs, azurerm_role_assignment.platform_acr] :
+      for r in [azurerm_role_assignment.platform_logs, azurerm_role_assignment.platform_acr] :
       !strcontains(r.role_definition_name, "Key Vault")
     ])
     error_message = "the platform identity must not read Key Vault"

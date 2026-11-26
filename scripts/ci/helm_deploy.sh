@@ -30,7 +30,9 @@ kube_context
 az acr repository show --name "${ACR_LOGIN_SERVER%%.*}" --image "airflow3-platform:${TAG}" --output none \
   || die "image airflow3-platform:${TAG} not found in ACR; did build-image run?"
 
-kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# Namespace (Pod Security labels) and PriorityClasses.
+# shellcheck disable=SC2016
+envsubst '${NAMESPACE}' < helm/platform/namespace.yaml | kubectl apply -f -
 
 # Secrets come from Key Vault through the CSI driver; CI never reads secret values.
 require_kv_csi
@@ -44,12 +46,13 @@ KV_API_SECRET_KEY="$(kv api-secret-key)"
 KV_JWT_SECRET="$(kv jwt-secret)"
 KV_REDIS_PASSWORD="$(kv redis-password)"
 KV_BROKER_URL="$(kv broker-url)"
+KV_RESULT_BACKEND_URL="$(kv result-backend-url)"
 KV_ENTRA_CLIENT_SECRET="$(kv entra-client-secret)"
 export SECRET_SYNC_CLIENT_ID TENANT_ID KV_METADATA_CONNECTION KV_FERNET_KEY KV_API_SECRET_KEY \
-  KV_JWT_SECRET KV_REDIS_PASSWORD KV_BROKER_URL KV_ENTRA_CLIENT_SECRET
+  KV_JWT_SECRET KV_REDIS_PASSWORD KV_BROKER_URL KV_RESULT_BACKEND_URL KV_ENTRA_CLIENT_SECRET
 # Literal variable list so envsubst leaves anything else untouched.
 # shellcheck disable=SC2016
-envsubst '${NAMESPACE} ${SECRET_SYNC_CLIENT_ID} ${TENANT_ID} ${KEY_VAULT_NAME} ${KV_METADATA_CONNECTION} ${KV_FERNET_KEY} ${KV_API_SECRET_KEY} ${KV_JWT_SECRET} ${KV_REDIS_PASSWORD} ${KV_BROKER_URL} ${KV_ENTRA_CLIENT_SECRET}' \
+envsubst '${NAMESPACE} ${SECRET_SYNC_CLIENT_ID} ${TENANT_ID} ${KEY_VAULT_NAME} ${KV_METADATA_CONNECTION} ${KV_FERNET_KEY} ${KV_API_SECRET_KEY} ${KV_JWT_SECRET} ${KV_REDIS_PASSWORD} ${KV_BROKER_URL} ${KV_RESULT_BACKEND_URL} ${KV_ENTRA_CLIENT_SECRET}' \
   < helm/platform/secret-sync.yaml | kubectl apply -f -
 if ! kubectl -n "${NAMESPACE}" rollout status deployment/airflow3-secret-sync --timeout=300s; then
   kubectl -n "${NAMESPACE}" describe pod -l app.kubernetes.io/name=airflow3-secret-sync | tail -30 || true
@@ -57,7 +60,7 @@ if ! kubectl -n "${NAMESPACE}" rollout status deployment/airflow3-secret-sync --
 fi
 # Synced Secrets appear shortly after the mount succeeds.
 for secret in airflow3-metadata airflow3-fernet-key airflow3-api-secret-key airflow3-jwt-secret \
-  airflow3-redis-password airflow3-broker-url airflow3-entra-oidc; do
+  airflow3-redis-password airflow3-broker-url airflow3-result-backend airflow3-entra-oidc; do
   for _ in $(seq 1 30); do
     kubectl -n "${NAMESPACE}" get secret "${secret}" >/dev/null 2>&1 && break
     sleep 2
@@ -93,21 +96,6 @@ run_bootstrap() {
 log INFO "bootstrap pre-phase (db migrate + create teams)"
 run_bootstrap pre
 
-# Per-team ServiceAccounts and pod templates first, so the scheduler finds every team's
-# template when it starts (the mounts are optional, but a missing one fails that team's tasks).
-while IFS= read -r team_env; do
-  [[ -n "${team_env}" ]] || continue
-  team_release="${RELEASE}-${team_env//_/-}"
-  log INFO "helm upgrade ${team_release} (helm/airflow-team)"
-  helm upgrade --install "${team_release}" helm/airflow-team \
-    --namespace "${NAMESPACE}" \
-    --values helm/airflow-team/values.yaml \
-    --values "${BUILD}/team-chart-values.yaml" \
-    --set-string "teamEnv=${team_env}" \
-    --set-string "image.tag=${TAG}" \
-    --rollback-on-failure --wait --timeout 5m
-done < "${BUILD}/teams.txt"
-
 log INFO "helm upgrade ${RELEASE} (chart ${CHART_VERSION}, image ${TAG})"
 helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null
 helm upgrade --install "${RELEASE}" apache-airflow/airflow \
@@ -120,6 +108,23 @@ helm upgrade --install "${RELEASE}" apache-airflow/airflow \
   --set-string "defaultAirflowTag=${TAG}" \
   --set-file apiServer.apiServerConfig=helm/webserver_config.py \
   --rollback-on-failure --wait --timeout 20m
+
+# Per-team releases (dag-processor, triggerer, KubernetesExecutor SA + pod template,
+# NetworkPolicies) after the core release: their pods mount its airflow3-config ConfigMap.
+# The scheduler's pod-template mounts are optional and fill in once these ConfigMaps exist.
+while IFS= read -r team_env; do
+  [[ -n "${team_env}" ]] || continue
+  team_release="${RELEASE}-${team_env//_/-}"
+  log INFO "helm upgrade ${team_release} (helm/airflow-team)"
+  helm upgrade --install "${team_release}" helm/airflow-team \
+    --namespace "${NAMESPACE}" \
+    --values helm/airflow-team/values.yaml \
+    --values "helm/airflow-team/values-${ENV}.yaml" \
+    --values "${BUILD}/team-chart-values.yaml" \
+    --set-string "teamEnv=${team_env}" \
+    --set-string "image.tag=${TAG}" \
+    --rollback-on-failure --wait --timeout 10m
+done < "${BUILD}/teams.txt"
 
 log INFO "bootstrap post-phase (teams sync + roles + verify)"
 run_bootstrap post

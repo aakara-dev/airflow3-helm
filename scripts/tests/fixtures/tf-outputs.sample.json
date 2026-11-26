@@ -28,6 +28,7 @@
       "jwt-secret": "airflow3-nonprod-jwt-secret",
       "redis-password": "airflow3-nonprod-redis-password",
       "broker-url": "airflow3-nonprod-broker-url",
+      "result-backend-url": "airflow3-nonprod-result-backend-url",
       "entra-client-secret": "airflow3-nonprod-entra-client-secret"
     }
   }

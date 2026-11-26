@@ -1,0 +1,115 @@
+# Per-team NetworkPolicies. Policies are additive, so these combine with the chart's own
+# (api-server, redis, scheduler, workers, statsd).
+{{- if .Values.networkPolicy.enabled }}
+{{- $team := include "team.env" . }}
+# 1) Team pods accept traffic only from their own team and from the API server (log fetching
+#    from workers :8793 and triggerers :8794).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: airflow3-{{ include "team.k8sName" . }}-isolate
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      airflow3.platform/team: {{ $team }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              airflow3.platform/team: {{ $team }}
+        - podSelector:
+            matchLabels:
+              tier: airflow
+              release: {{ .Values.airflowRelease }}
+              component: api-server
+---
+# 2) Team task pods (Celery workers and KubernetesExecutor pods) reach only DNS, the
+#    Execution API, StatsD and HTTPS. No rule admits the metadata DB (5432/6432): tasks use the
+#    team-scoped Execution API, and Celery results live in Redis.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: airflow3-{{ include "team.k8sName" . }}-tasks-egress
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      airflow3.platform/team: {{ $team }}
+    matchExpressions:
+      - key: airflow3.platform/executor
+        operator: In
+        values: [celery, kubernetes]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: airflow
+              release: {{ .Values.airflowRelease }}
+              component: api-server
+      ports:
+        - { port: 8080, protocol: TCP }
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: airflow
+              release: {{ .Values.airflowRelease }}
+              component: statsd
+      ports:
+        - { port: 9125, protocol: UDP }
+    # Entra ID tokens and Azure services over public endpoints. Private ranges are excluded
+    # so this rule never reaches in-cluster or VNet services such as the PG server.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - { port: 443, protocol: TCP }
+    {{- with .Values.networkPolicy.platformCidrs }}
+    # Private endpoints of the platform storage account.
+    - to:
+        {{- range . }}
+        - ipBlock: { cidr: {{ . }} }
+        {{- end }}
+      ports:
+        - { port: 443, protocol: TCP }
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# 3) Celery workers additionally need the broker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: airflow3-{{ include "team.k8sName" . }}-celery-egress
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      airflow3.platform/team: {{ $team }}
+      airflow3.platform/executor: celery
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: airflow
+              release: {{ .Values.airflowRelease }}
+              component: redis
+      ports:
+        - { port: 6379, protocol: TCP }
+{{- end }}

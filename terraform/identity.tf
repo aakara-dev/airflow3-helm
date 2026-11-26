@@ -2,9 +2,10 @@
 # prefixes with ABAC conditions, so one storage account serves every team without
 # cross-team reads or writes in Azure (not only in Airflow).
 #
-#   platform      scheduler, api-server, dag-processor, triggerer. Reads every team's DAGs
-#                 (shared dag-processor) and writes logs (shared triggerer).
-#   team[t]       one per team_env: its Celery worker set and its KubernetesExecutor pods.
+#   platform      scheduler and api-server only: reads task logs for the UI. No DAG access
+#                 (DAG code is shown from the metadata DB) and no write access anywhere.
+#   team[t]       one per team_env: its Celery worker set, KubernetesExecutor pods,
+#                 dag-processor and triggerer (helm/airflow-team).
 #   secret-sync   only the Key Vault CSI sync pod; the one identity that can read secrets.
 #   team_ci[t]    one per team_env with a dag_repo: GitLab pipelines publishing DAGs.
 
@@ -64,7 +65,7 @@ locals {
   team_k8s_names = { for t in var.team_envs : t => replace(t, "_", "-") }
 
   # Two ServiceAccounts per team_env, both federated to the team identity:
-  #   airflow3-team-<k8s>    KubernetesExecutor pods (helm/airflow-team)
+  #   airflow3-team-<k8s>    KubernetesExecutor pods, dag-processor, triggerer (helm/airflow-team)
   #   airflow3-worker-<k8s>  Celery worker set (chart workers.celery.sets)
   team_federations = merge([
     for t, k in local.team_k8s_names : {
@@ -110,16 +111,9 @@ resource "azurerm_federated_identity_credential" "platform" {
   subject                   = "system:serviceaccount:${var.kubernetes_namespace}:${each.key}"
 }
 
-resource "azurerm_role_assignment" "platform_dags" {
-  scope                = azurerm_storage_container.this["dags"].id
-  role_definition_name = "Storage Blob Data Reader"
-  principal_id         = azurerm_user_assigned_identity.platform.principal_id
-  principal_type       = "ServicePrincipal"
-}
-
 resource "azurerm_role_assignment" "platform_logs" {
   scope                = azurerm_storage_container.this["logs"].id
-  role_definition_name = "Storage Blob Data Contributor"
+  role_definition_name = "Storage Blob Data Reader"
   principal_id         = azurerm_user_assigned_identity.platform.principal_id
   principal_type       = "ServicePrincipal"
 }

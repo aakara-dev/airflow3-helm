@@ -1,0 +1,5 @@
+# nonprod overrides for every helm/airflow-team release.
+# Storage is reached over its public endpoint in nonprod (create_private_endpoint = false),
+# so no private endpoint CIDRs are needed.
+networkPolicy:
+  platformCidrs: []

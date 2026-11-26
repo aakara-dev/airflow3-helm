@@ -39,6 +39,9 @@ locals {
     redis-password = random_password.redis.result
     # Chart-internal Redis service is <release>-redis; release name is fixed to airflow3.
     broker-url = "redis://:${random_password.redis.result}@airflow3-redis:6379/0"
+    # Celery results in Redis db 1, not the metadata DB, so Celery workers need no DB
+    # access and NetworkPolicy can deny it (helm/airflow-team/templates/networkpolicy.yaml).
+    result-backend-url = "redis://:${random_password.redis.result}@airflow3-redis:6379/1"
   }
 }
 

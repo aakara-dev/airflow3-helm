@@ -39,7 +39,8 @@ TLS_SECRET = "airflow3-tls"
 WI_ANNOTATION = "azure.workload.identity/client-id"
 TEAM_LABEL = "airflow3.platform/team"
 # Shared control-plane components federated to the platform identity in terraform/identity.tf.
-SA_COMPONENTS = ("scheduler", "dagProcessor", "apiServer", "triggerer")
+# The dag-processor and triggerer run per team (helm/airflow-team) under team identities.
+SA_COMPONENTS = ("scheduler", "apiServer")
 REQUIRED = (
     "platform_workload_identity_client_id",
     "team_workload_identity_client_ids",

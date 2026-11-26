@@ -32,7 +32,7 @@ from sqlalchemy.orm import Mapper
 
 # airflow.settings copies every public name of this module into its own namespace; keep
 # that to the hooks Airflow looks up.
-__all__ = ["dag_policy", "task_policy"]
+__all__ = ["dag_policy", "pod_mutation_hook", "task_policy"]
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,15 @@ DEFAULT_K8S_RESOURCES = {
 DEFAULT_PLATFORM_CONN_IDS = "wasb_default"
 # What may follow "<team_env>_" in a team-owned object name.
 OBJECT_SUFFIX_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+# <team>_<subenv>: neither part contains "_" (scripts/render_team_config.py), so the team_env
+# is always the first two "_"-separated parts of a dag_id.
+TEAM_ENV_RE = re.compile(r"[a-z][a-z0-9]{1,20}_[a-z][a-z0-9]{1,9}")
+# Must match helm/airflow-team and helm/values-base.yaml.
+TEAM_LABEL = "airflow3.platform/team"
+EXECUTOR_LABEL = "airflow3.platform/executor"
+WORKLOAD_IDENTITY_LABEL = "azure.workload.identity/use"
+POOL_LABEL = "airflow3.platform/pool"
+WORKER_POOL = "worker"
 
 
 def _allowed_team_envs() -> set[str]:
@@ -200,6 +209,85 @@ def _apply_k8s_defaults(task) -> None:
         base.resources = k8s.V1ResourceRequirements(**DEFAULT_K8S_RESOURCES)
     executor_config["pod_override"] = pod_override
     task.executor_config = executor_config
+
+
+# --------------------------------------------------------------- pod mutation hook ----
+
+
+def team_env_of_dag_id(dag_id: str | None) -> str | None:
+    """The registered team_env that owns a dag_id ("cat_dev_load" -> "cat_dev"), or None."""
+    if not dag_id:
+        return None
+    candidate = "_".join(dag_id.split("_")[:2])
+    if not TEAM_ENV_RE.fullmatch(candidate) or not dag_id.startswith(f"{candidate}_"):
+        return None
+    allowed = _allowed_team_envs()
+    if allowed and candidate not in allowed:
+        return None
+    return candidate
+
+
+def _pod_team_env(pod) -> str | None:
+    # KubernetesExecutor sets the full dag_id as an annotation; labels hold a sanitised copy
+    # (KubernetesPodOperator only sets the label). dag_policy guarantees the team prefix.
+    meta = pod.metadata
+    for source in ((meta.annotations or {}), (meta.labels or {})):
+        team_env = team_env_of_dag_id(source.get("dag_id"))
+        if team_env:
+            return team_env
+    return None
+
+
+def pod_mutation_hook(pod) -> None:
+    """Re-assert team isolation on every pod Airflow launches.
+
+    Runs on the final pod (pod template + executor_config pod_override) for KubernetesExecutor
+    tasks and KubernetesPodOperator pods. Whatever the DAG asked for, the pod runs as its own
+    team's ServiceAccount (team Azure identity) on the worker pool, without host access or
+    privileges, and carries the labels its team's NetworkPolicies select on.
+    """
+    from kubernetes.client import models as k8s
+
+    team_env = _pod_team_env(pod)
+    if team_env is None:
+        raise AirflowClusterPolicyViolation(
+            f"pod {getattr(pod.metadata, 'name', None)!r}: cannot determine the owning team_env from its dag_id"
+        )
+
+    pod.metadata.labels = {
+        **(pod.metadata.labels or {}),
+        TEAM_LABEL: team_env,
+        EXECUTOR_LABEL: "kubernetes",
+        WORKLOAD_IDENTITY_LABEL: "true",
+    }
+
+    spec = pod.spec
+    spec.service_account_name = f"airflow3-team-{team_env.replace('_', '-')}"
+    spec.automount_service_account_token = False
+    spec.host_network = False
+    spec.host_pid = False
+    spec.host_ipc = False
+
+    host_paths = {v.name for v in (spec.volumes or []) if v.host_path is not None}
+    if host_paths:
+        logger.warning("removing hostPath volumes pod=%s volumes=%s", pod.metadata.name, sorted(host_paths))
+    spec.volumes = [v for v in (spec.volumes or []) if v.name not in host_paths] or None
+    for container in [*(spec.containers or []), *(spec.init_containers or [])]:
+        container.volume_mounts = [
+            m for m in (container.volume_mounts or []) if m.name not in host_paths
+        ] or None
+        security = container.security_context or k8s.V1SecurityContext()
+        security.privileged = False
+        security.allow_privilege_escalation = False
+        container.security_context = security
+
+    # Pin to the worker pool: tasks never land on the platform pool or Airflow 2 pools.
+    spec.node_selector = {POOL_LABEL: WORKER_POOL}
+    spec.tolerations = [
+        k8s.V1Toleration(key=POOL_LABEL, operator="Equal", value=WORKER_POOL, effect="NoSchedule")
+    ]
+    if spec.affinity is not None:
+        spec.affinity.node_affinity = None
 
 
 # ------------------------------------------------------------ write-time name guard ----

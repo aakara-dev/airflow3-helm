@@ -1,0 +1,8 @@
+# prod overrides for every helm/airflow-team release.
+triggerer:
+  replicas: 2 # HA per team, with a PodDisruptionBudget
+
+networkPolicy:
+  # Private endpoint subnet of the storage account (terraform private_endpoint_subnet_id).
+  # Placeholder: replace with the real CIDR, otherwise prod task pods cannot reach blob storage.
+  platformCidrs: ["10.255.255.0/27"]

@@ -1,0 +1,79 @@
+# DAG processor that parses ONLY this team_env's bundle (dag-processor --bundle-name), under
+# the team's identity, so ABAC limits it to dags/<team_env>/ and parse-time code cannot read
+# other teams' DAGs. Verified for 3.4.0: a processor scoped by bundle name syncs bundles with
+# deactivate_missing=False and only marks its own files stale (dag_processing/manager.py).
+{{- if .Values.dagProcessor.enabled }}
+{{- $team := include "team.env" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow3-dp-{{ include "team.k8sName" . }}
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+    component: dag-processor
+spec:
+  replicas: 1
+  # One processor per bundle: never run two side by side during a rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      component: dag-processor
+      airflow3.platform/team: {{ $team }}
+  template:
+    metadata:
+      labels:
+        tier: airflow
+        release: {{ .Values.airflowRelease }}
+        component: dag-processor
+        airflow3.platform/team: {{ $team }}
+        azure.workload.identity/use: "true"
+      annotations:
+        # Roll the processor when the team's chart values change.
+        checksum/values: {{ toJson .Values | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "team.serviceAccount" . }}
+      automountServiceAccountToken: false
+      priorityClassName: {{ .Values.priorityClassNames.core }}
+      securityContext:
+        {{- include "team.podSecurity" . | nindent 8 }}
+      nodeSelector:
+        {{- toYaml .Values.controlPlane.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.controlPlane.tolerations | nindent 8 }}
+      initContainers:
+        {{- include "team.waitForMigrations" . | nindent 8 }}
+      containers:
+        - name: dag-processor
+          image: {{ include "team.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["bash", "-c", "exec airflow dag-processor --bundle-name {{ $team }}"]
+          securityContext:
+            {{- include "team.containerSecurity" . | nindent 12 }}
+          envFrom:
+            - configMapRef:
+                name: {{ .Values.platformConfigMap }}
+          env:
+            {{- include "team.controlEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.dagProcessor.resources | nindent 12 }}
+          livenessProbe:
+            {{- include "team.livenessProbe" "DagProcessorJob" | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /opt/airflow/airflow.cfg
+              subPath: airflow.cfg
+              readOnly: true
+            - name: logs
+              mountPath: /opt/airflow/logs
+            - name: bundles
+              mountPath: /opt/airflow/dag_bundles
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Values.airflowRelease }}-config
+        - name: logs
+          emptyDir: {}
+        - name: bundles
+          emptyDir: {}
+{{- end }}

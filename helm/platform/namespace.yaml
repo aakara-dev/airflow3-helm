@@ -1,0 +1,39 @@
+# Namespace and PriorityClasses for the Airflow 3 instance. Rendered with envsubst and applied
+# by scripts/ci/helm_deploy.sh before anything else. Outside the chart so the PriorityClass
+# names are not prefixed with the release name; airflow3- keeps them apart from Airflow 2.
+#
+# Pod Security Admission: "restricted" is audited and warned about, not yet enforced. Switch
+# enforce to restricted once a deploy shows no warnings (kubectl get events, API warnings in
+# the deploy log, or `kubectl label --dry-run=server ns ${NAMESPACE} pod-security.kubernetes.io/enforce=restricted --overwrite`).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: airflow3
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# Control plane (scheduler, api-server, redis, per-team dag-processors/triggerers): may preempt tasks.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: airflow3-core
+  labels:
+    app.kubernetes.io/part-of: airflow3
+value: 100000
+globalDefault: false
+description: Airflow 3 control plane.
+---
+# Task pods (Celery workers, KubernetesExecutor pods): never preempt anything.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: airflow3-task
+  labels:
+    app.kubernetes.io/part-of: airflow3
+value: 1000
+preemptionPolicy: Never
+globalDefault: false
+description: Airflow 3 task pods; queue instead of preempting.

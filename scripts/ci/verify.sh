@@ -14,13 +14,21 @@ az_login
 install_kube_tools
 kube_context
 
-for d in airflow3-scheduler airflow3-api-server airflow3-dag-processor; do
+for d in airflow3-scheduler airflow3-api-server; do
   kubectl -n "${NAMESPACE}" rollout status "deployment/${d}" --timeout=300s
 done
-kubectl -n "${NAMESPACE}" rollout status statefulset/airflow3-triggerer --timeout=300s
+# Per-team dag-processors and triggerers (helm/airflow-team).
+team_deploys="$(kubectl -n "${NAMESPACE}" get deployment \
+  -l 'airflow3.platform/team,component in (dag-processor,triggerer)' -o name)"
+[[ -n "${team_deploys}" ]] || die "no per-team dag-processor/triggerer deployments found"
+while IFS= read -r d; do
+  kubectl -n "${NAMESPACE}" rollout status "${d}" --timeout=300s
+done <<<"${team_deploys}"
 
 exec_af() { kubectl -n "${NAMESPACE}" exec deploy/airflow3-scheduler -c scheduler -- "$@"; }
 exec_af airflow jobs check --job-type SchedulerJob --allow-multiple --limit 5
+exec_af airflow jobs check --job-type DagProcessorJob --allow-multiple --limit 100
+exec_af airflow jobs check --job-type TriggererJob --allow-multiple --limit 100
 exec_af airflow teams verify
 exec_af airflow dags list-import-errors
 

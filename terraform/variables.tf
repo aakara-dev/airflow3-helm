@@ -150,13 +150,11 @@ variable "kubernetes_namespace" {
 }
 
 variable "platform_service_accounts" {
-  description = "Shared control-plane ServiceAccounts federated to the platform identity (names set in helm/values-base.yaml). Team workers and task pods use per-team identities instead."
+  description = "Shared control-plane ServiceAccounts federated to the platform identity (names set in helm/values-base.yaml). Everything that runs team code uses per-team identities instead."
   type        = list(string)
   default = [
     "airflow3-scheduler",
-    "airflow3-dag-processor",
     "airflow3-api-server",
-    "airflow3-triggerer",
   ]
 }
 

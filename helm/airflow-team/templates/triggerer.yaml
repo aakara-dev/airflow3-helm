@@ -1,0 +1,96 @@
+# Triggerer that runs ONLY this team_env's triggers (triggerer --team-name), under the team's
+# identity. Trigger logs are uploaded to remote logging (logs/task-logs/dag_id=<team_env>_*).
+{{- if .Values.triggerer.enabled }}
+{{- $team := include "team.env" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow3-trig-{{ include "team.k8sName" . }}
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+    component: triggerer
+spec:
+  replicas: {{ .Values.triggerer.replicas }}
+  selector:
+    matchLabels:
+      component: triggerer
+      airflow3.platform/team: {{ $team }}
+  template:
+    metadata:
+      labels:
+        tier: airflow
+        release: {{ .Values.airflowRelease }}
+        component: triggerer
+        airflow3.platform/team: {{ $team }}
+        azure.workload.identity/use: "true"
+      annotations:
+        checksum/values: {{ toJson .Values | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "team.serviceAccount" . }}
+      automountServiceAccountToken: false
+      priorityClassName: {{ .Values.priorityClassNames.core }}
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        {{- include "team.podSecurity" . | nindent 8 }}
+      nodeSelector:
+        {{- toYaml .Values.controlPlane.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.controlPlane.tolerations | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              component: triggerer
+              airflow3.platform/team: {{ $team }}
+      initContainers:
+        {{- include "team.waitForMigrations" . | nindent 8 }}
+      containers:
+        - name: triggerer
+          image: {{ include "team.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["bash", "-c", "exec airflow triggerer --team-name {{ $team }}"]
+          securityContext:
+            {{- include "team.containerSecurity" . | nindent 12 }}
+          envFrom:
+            - configMapRef:
+                name: {{ .Values.platformConfigMap }}
+          env:
+            {{- include "team.controlEnv" . | nindent 12 }}
+          ports:
+            - name: triggerer-logs
+              containerPort: 8794
+          resources:
+            {{- toYaml .Values.triggerer.resources | nindent 12 }}
+          livenessProbe:
+            {{- include "team.livenessProbe" "TriggererJob" | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /opt/airflow/airflow.cfg
+              subPath: airflow.cfg
+              readOnly: true
+            - name: logs
+              mountPath: /opt/airflow/logs
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Values.airflowRelease }}-config
+        - name: logs
+          emptyDir: {}
+{{- if gt (int .Values.triggerer.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: airflow3-trig-{{ include "team.k8sName" . }}
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      component: triggerer
+      airflow3.platform/team: {{ $team }}
+{{- end }}
+{{- end }}

@@ -27,10 +27,13 @@ airflowLocalSettings: ""
 executor: "CeleryExecutor,KubernetesExecutor"
 
 # ---------------------------------------------------------------- secrets (no plaintext)
-# All created by the helm-deploy CI job from Key Vault before `helm upgrade`.
+# Synced from Key Vault by the CSI driver (helm/platform/secret-sync.yaml) before `helm upgrade`.
 data:
   metadataSecretName: airflow3-metadata # key: connection
   brokerUrlSecretName: airflow3-broker-url # key: connection
+  # Celery results in Redis db 1 instead of the metadata DB: Celery workers then need no DB
+  # access, and the team NetworkPolicies deny it (helm/airflow-team).
+  resultBackendSecretName: airflow3-result-backend # key: connection
 fernetKeySecretName: airflow3-fernet-key # key: fernet-key
 apiSecretKeySecretName: airflow3-api-secret-key # key: api-secret-key
 jwtSecretName: airflow3-jwt-secret # key: jwt-secret
@@ -46,6 +49,12 @@ pgbouncer:
 redis:
   enabled: true
   passwordSecretName: airflow3-redis-password # key: password
+  # The chart defaults Redis to uid 0; run as the image's redis user so the pod passes PSA
+  # "restricted" (helm/platform/namespace.yaml).
+  securityContexts:
+    pod: { runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, fsGroup: 999, seccompProfile: { type: RuntimeDefault } }
+    container: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+  priorityClassName: airflow3-core
   persistence:
     enabled: true
     size: 1Gi
@@ -103,6 +112,28 @@ config:
   scheduler:
     task_instance_heartbeat_timeout: 600
 
+# ---------------------------------------------------------------- pod security
+# Every chart pod: non-root, RuntimeDefault seccomp, no privilege escalation, no capabilities
+# (PSA "restricted", see helm/platform/namespace.yaml). Components with their own image user
+# (redis, statsd) override the pod context below.
+securityContexts:
+  pod:
+    runAsNonRoot: true
+    runAsUser: 50000
+    runAsGroup: 0
+    fsGroup: 0
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    allowPrivilegeEscalation: false
+    capabilities: { drop: ["ALL"] }
+
+# ---------------------------------------------------------------- network policies
+# Chart policies (api-server, redis, scheduler, workers, statsd) plus per-team policies in
+# helm/airflow-team: team pods only accept traffic from their own team, and team task pods
+# (Celery + KubernetesExecutor) cannot reach the metadata DB.
+networkPolicies:
+  enabled: true
+
 # ---------------------------------------------------------------- scheduling
 # Control-plane pods -> dedicated platform pool (terraform/nodepools.tf).
 nodeSelector:
@@ -133,6 +164,7 @@ scheduler:
   replicas: 1
   labels: { azure.workload.identity/use: "true" }
   serviceAccount: { create: true, name: airflow3-scheduler }
+  priorityClassName: airflow3-core
   resources:
     requests: { cpu: "1", memory: 2Gi }
     limits: { cpu: "2", memory: 4Gi }
@@ -140,23 +172,29 @@ scheduler:
     enabled: true
     config: { maxUnavailable: 1 }
 
+# Parsing and triggers run team code, so they run per team_env in helm/airflow-team
+# (dag-processor --bundle-name, triggerer --team-name) under the team's identity.
 dagProcessor:
-  enabled: true
-  replicas: 1
-  labels: { azure.workload.identity/use: "true" }
-  serviceAccount: { create: true, name: airflow3-dag-processor }
-  resources:
-    requests: { cpu: 500m, memory: 1Gi }
-    limits: { cpu: "2", memory: 4Gi }
-  podDisruptionBudget:
-    enabled: true
-    config: { maxUnavailable: 1 }
+  enabled: false
+triggerer:
+  enabled: false
 
 apiServer:
   replicas: 1
   labels: { azure.workload.identity/use: "true" }
   serviceAccount: { create: true, name: airflow3-api-server }
+  priorityClassName: airflow3-core
   args: ["bash", "-c", "exec airflow api-server --proxy-headers"]
+  networkPolicy:
+    ingress:
+      # Without peers the chart's policy admits nothing, including the Execution API used by
+      # every task, dag-processor and triggerer. Peers: the internal ingress controller and
+      # Airflow pods of this release (chart components and helm/airflow-team pods).
+      from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx-internal } # adjust to the ingress controller namespace
+        - podSelector:
+            matchLabels: { tier: airflow, release: airflow3 }
   # apiServerConfig is injected with: --set-file apiServer.apiServerConfig=helm/webserver_config.py
   env:
     # Only the API server gets the OIDC client secret.
@@ -172,16 +210,7 @@ apiServer:
     enabled: true
     config: { maxUnavailable: 1 }
 
-triggerer:
-  replicas: 1
-  labels: { azure.workload.identity/use: "true" }
-  serviceAccount: { create: true, name: airflow3-triggerer }
-  resources:
-    requests: { cpu: 250m, memory: 1Gi }
-    limits: { cpu: "1", memory: 2Gi }
-
 migrateDatabaseJob:
-  labels: { azure.workload.identity/use: "true" }
   serviceAccount: { create: true, name: airflow3-migrate-db }
 
 # Task execution -> dedicated worker pool. Inherited by every Celery worker set and by
@@ -189,6 +218,8 @@ migrateDatabaseJob:
 workers:
   labels: { azure.workload.identity/use: "true" }
   serviceAccount: { create: true, name: airflow3-worker }
+  # Task pods never preempt the control plane.
+  priorityClassName: airflow3-task
   nodeSelector:
     airflow3.platform/pool: worker
   tolerations:
@@ -224,6 +255,9 @@ ingress:
 
 statsd:
   enabled: true
+  securityContexts:
+    pod: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+    container: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: 200m, memory: 128Mi }

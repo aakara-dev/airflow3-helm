@@ -28,10 +28,13 @@ stages:
 
 variables:
   GIT_DEPTH: "0" # image tag uses `git log -- docker/`
-  TF_IMAGE: hashicorp/terraform:1.17.2
-  AZ_IMAGE: mcr.microsoft.com/azure-cli:2.93.0
+  # Every tool image pinned by digest (tag kept for readability). Bump tag and digest together.
+  TF_IMAGE: hashicorp/terraform:1.17.2@sha256:6e9c1e647c31a960dc9b59e13272f9111d90010c10b717f77ffb324767660475
+  AZ_IMAGE: mcr.microsoft.com/azure-cli:2.93.0@sha256:cf40cc2f8895161698cfb16aec989c60250e66c105b57752b30a20d87d515963
   PY_IMAGE: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
-  SHELLCHECK_IMAGE: koalaman/shellcheck-alpine:v0.11.0
+  SHELLCHECK_IMAGE: koalaman/shellcheck-alpine:v0.11.0@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002
+  HADOLINT_IMAGE: hadolint/hadolint:v2.12.0@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e
+  KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.7.0-alpine@sha256:8f0eeaaa96ba27ba1500b0e4b1c215acc358d159c62a7ecae58d7a03403287b0
   UV_VERSION: "0.12.5"
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
@@ -97,6 +100,14 @@ validate:shell:
     entrypoint: [""]
   script:
     - shellcheck -x -P SCRIPTDIR -s bash scripts/ci/*.sh
+
+validate:docker:
+  stage: validate
+  image:
+    name: $HADOLINT_IMAGE
+    entrypoint: [""]
+  script:
+    - hadolint docker/Dockerfile
 
 validate:terraform:
   stage: validate

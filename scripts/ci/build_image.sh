@@ -16,6 +16,11 @@ fi
 log INFO "running image tests (target=test) for ${REPO}:${TAG}"
 az acr build --registry "${ACR_NAME}" --target test --no-push --platform linux/amd64 docker/
 
+# Vulnerability gate on the exact image filesystem: fails on fixable CRITICAL not accepted in
+# docker/.trivyignore; fixable HIGH is reported in the log.
+log INFO "scanning image (target=scan) for ${REPO}:${TAG}"
+az acr build --registry "${ACR_NAME}" --target scan --no-push --platform linux/amd64 docker/
+
 log INFO "building and pushing ${REPO}:${TAG}"
 az acr build --registry "${ACR_NAME}" --image "${REPO}:${TAG}" --platform linux/amd64 \
   --build-arg BUILDKIT_INLINE_CACHE=1 docker/

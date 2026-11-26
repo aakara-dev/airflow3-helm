@@ -1,0 +1,17 @@
+# Accepted vulnerabilities for the platform image scan (Dockerfile `scan` stage).
+# One CVE per line, each with: why it is accepted, who accepted it (role), review-by date.
+# Remove an entry as soon as the base image ships the fix.
+
+# linux-libc-dev (kernel headers) in apache/airflow:3.4.0-python3.12. Compile-time headers only;
+# containers run the host (AKS node) kernel, never this one. Platform owner; review-by 2027-02-28.
+CVE-2026-99362
+
+# pcre2 10.32 vendored (AlmaLinux 8 build, found via the wheels' PEP 770 SBOMs) inside
+# psycopg2_binary 2.9.13 and psycopg_binary 3.3.6, both pinned by the official Airflow 3.4.0
+# constraints. libpq never compiles user-supplied regular expressions, so the pcre2 compile/match
+# bugs are not reachable. The Debian system pcre2 (10.46-1~deb13u3) is already fixed.
+# Fix path: drop these when the constraints move to rebuilt psycopg wheels.
+# Platform owner; review-by 2027-02-28.
+CVE-2022-1586
+CVE-2022-1587
+CVE-2025-58050

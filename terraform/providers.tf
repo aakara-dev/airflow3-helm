@@ -20,8 +20,9 @@ terraform {
   backend "azurerm" {}
 }
 
-# Authenticates as the GitLab CI service principal via ARM_CLIENT_ID / ARM_CLIENT_SECRET /
-# ARM_TENANT_ID / ARM_SUBSCRIPTION_ID (protected, masked CI variables).
+# Authenticates as the deployment app registration with GitLab OIDC: ARM_USE_OIDC=true,
+# ARM_OIDC_TOKEN (the job's id_token), ARM_CLIENT_ID / ARM_TENANT_ID / ARM_SUBSCRIPTION_ID.
+# No client secret exists. Locally, `az login` works through the provider's Azure CLI auth.
 provider "azurerm" {
   features {
     key_vault {

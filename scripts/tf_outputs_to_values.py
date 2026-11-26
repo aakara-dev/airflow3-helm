@@ -3,19 +3,28 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml>=6.0"]
 # ///
-"""Turn `terraform output -json` into a Helm values fragment (build/<env>/tf-values.yaml).
+"""Turn `terraform output -json` into Helm values fragments.
 
-Carries only non-secret identifiers: Workload Identity client ID, tenant ID, storage endpoint,
+Carries only non-secret identifiers: Workload Identity client IDs, tenant ID, storage endpoint,
 UI hostname, ACR repository. Secrets never pass through here.
+
+Outputs:
+  VALUES             values for the core release (apache-airflow/airflow), applied after
+                     team-values.yaml. Re-emits workers.celery.sets from --team-values with
+                     each set's ServiceAccount annotated with its team's identity (Helm
+                     replaces lists, so the sets cannot be patched from a separate file).
+  --team-chart-values  shared values for every helm/airflow-team release.
 
 Usage:
   terraform -chdir=terraform output -json > build/nonprod/tf-outputs.json
-  uv run scripts/tf_outputs_to_values.py build/nonprod/tf-outputs.json build/nonprod/tf-values.yaml
+  uv run scripts/tf_outputs_to_values.py build/nonprod/tf-outputs.json build/nonprod/tf-values.yaml \
+      --team-values build/nonprod/team-values.yaml --team-chart-values build/nonprod/team-chart-values.yaml
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import sys
@@ -28,10 +37,12 @@ logger = logging.getLogger(__name__)
 IMAGE_NAME = "airflow3-platform"
 TLS_SECRET = "airflow3-tls"
 WI_ANNOTATION = "azure.workload.identity/client-id"
-# Components whose ServiceAccount is federated in terraform/identity.tf.
-SA_COMPONENTS = ("scheduler", "dagProcessor", "apiServer", "triggerer", "migrateDatabaseJob")
+TEAM_LABEL = "airflow3.platform/team"
+# Shared control-plane components federated to the platform identity in terraform/identity.tf.
+SA_COMPONENTS = ("scheduler", "dagProcessor", "apiServer", "triggerer")
 REQUIRED = (
-    "workload_identity_client_id",
+    "platform_workload_identity_client_id",
+    "team_workload_identity_client_ids",
     "tenant_id",
     "storage_blob_endpoint",
     "ui_fqdn",
@@ -40,15 +51,38 @@ REQUIRED = (
 )
 
 
-def build_values(outputs: dict) -> dict:
+def _outputs(outputs: dict) -> dict:
     missing = [k for k in REQUIRED if k not in outputs]
     if missing:
         raise KeyError(f"terraform outputs missing: {', '.join(missing)}")
-    out = {k: v["value"] for k, v in outputs.items()}
-    annotations = {WI_ANNOTATION: out["workload_identity_client_id"]}
-    wasb_conn = json.dumps({"conn_type": "wasb", "host": out["storage_blob_endpoint"]})
+    return {k: v["value"] for k, v in outputs.items()}
+
+
+def wasb_connection(out: dict) -> str:
+    # Host only: WasbHook falls back to DefaultAzureCredential (the pod's Workload Identity).
+    return json.dumps({"conn_type": "wasb", "host": out["storage_blob_endpoint"]})
+
+
+def annotated_worker_sets(team_values: dict, team_client_ids: dict[str, str]) -> list[dict]:
+    """Copy the rendered Celery worker sets, adding each team's identity to its ServiceAccount."""
+    sets = copy.deepcopy(((team_values.get("workers") or {}).get("celery") or {}).get("sets") or [])
+    for s in sets:
+        team_env = (s.get("labels") or {}).get(TEAM_LABEL)
+        if team_env not in team_client_ids:
+            raise KeyError(
+                f"worker set {s.get('name')!r}: no team identity for {team_env!r} in terraform outputs "
+                "(re-run terraform apply after changing config/teams.yaml)"
+            )
+        annotations = s.setdefault("serviceAccount", {}).setdefault("annotations", {})
+        annotations[WI_ANNOTATION] = team_client_ids[team_env]
+    return sets
+
+
+def build_values(outputs: dict, team_values: dict | None = None) -> dict:
+    out = _outputs(outputs)
+    annotations = {WI_ANNOTATION: out["platform_workload_identity_client_id"]}
     extra_env = [
-        {"name": "AIRFLOW_CONN_WASB_DEFAULT", "value": wasb_conn},
+        {"name": "AIRFLOW_CONN_WASB_DEFAULT", "value": wasb_connection(out)},
         {"name": "AIRFLOW3_ENTRA_TENANT_ID", "value": out["tenant_id"]},
         {"name": "AIRFLOW3_ENTRA_CLIENT_ID", "value": out["entra_client_id"]},
     ]
@@ -63,15 +97,30 @@ def build_values(outputs: dict) -> dict:
                 "hosts": [{"name": out["ui_fqdn"], "tls": {"enabled": True, "secretName": TLS_SECRET}}]
             }
         },
-        "workers": {
-            # Inherited by every per-team Celery worker set.
-            "serviceAccount": {"annotations": annotations},
-            "kubernetes": {"serviceAccount": {"annotations": annotations}},
-        },
     }
     for component in SA_COMPONENTS:
         values[component] = {"serviceAccount": {"annotations": annotations}}
+    if team_values is not None:
+        sets = annotated_worker_sets(team_values, out["team_workload_identity_client_ids"])
+        values["workers"] = {"celery": {"sets": sets}}
     return values
+
+
+def build_team_chart_values(outputs: dict) -> dict:
+    out = _outputs(outputs)
+    return {
+        "image": {"repository": f"{out['acr_login_server']}/{IMAGE_NAME}"},
+        "tenantId": out["tenant_id"],
+        "workloadIdentityClientIds": out["team_workload_identity_client_ids"],
+        "wasbConnection": wasb_connection(out),
+    }
+
+
+def _write(path: Path, values: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = "# GENERATED by scripts/tf_outputs_to_values.py from terraform outputs. Do not edit.\n"
+    path.write_text(header + yaml.safe_dump(values, sort_keys=False, width=1000))
+    logger.info("wrote helm values file=%s", path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,6 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("outputs_json", type=Path)
     parser.add_argument("values_yaml", type=Path)
+    parser.add_argument(
+        "--team-values", type=Path, help="build/<env>/team-values.yaml from render_team_config.py"
+    )
+    parser.add_argument("--team-chart-values", type=Path, help="write shared helm/airflow-team values here")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -87,14 +140,16 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     try:
-        values = build_values(json.loads(args.outputs_json.read_text()))
-    except (KeyError, json.JSONDecodeError):
+        outputs = json.loads(args.outputs_json.read_text())
+        team_values = yaml.safe_load(args.team_values.read_text()) if args.team_values else None
+        values = build_values(outputs, team_values)
+        team_chart = build_team_chart_values(outputs) if args.team_chart_values else None
+    except (KeyError, json.JSONDecodeError, yaml.YAMLError, OSError):
         logger.exception("cannot build helm values from file=%s", args.outputs_json)
         return 1
-    args.values_yaml.parent.mkdir(parents=True, exist_ok=True)
-    header = "# GENERATED by scripts/tf_outputs_to_values.py from terraform outputs. Do not edit.\n"
-    args.values_yaml.write_text(header + yaml.safe_dump(values, sort_keys=False, width=1000))
-    logger.info("wrote helm values file=%s", args.values_yaml)
+    _write(args.values_yaml, values)
+    if team_chart is not None:
+        _write(args.team_chart_values, team_chart)
     return 0
 
 

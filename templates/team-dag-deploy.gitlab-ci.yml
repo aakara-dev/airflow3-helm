@@ -12,11 +12,15 @@
 #         storage_account_nonprod: stairflow3nonprod
 #         storage_account_prod: stairflow3prod
 #         branch_subenvs: "develop=dev,release/uat=uat,main=prod"
+#         ci_client_ids: "dev=<guid>,uat=<guid>,prod=<guid>"
+#         tenant_id: <guid>
 #
-# Authentication is secretless: GitLab OIDC (id_tokens) -> federated credential on the team's
-# CI principal (config/teams.yaml ci_principal_ids). Terraform grants that principal write
-# access ONLY under dags/<team>_<subenv>/ (ABAC). Required protected CI variables in the team
-# repo: AZURE_CLIENT_ID_NONPROD, AZURE_CLIENT_ID_PROD, AZURE_TENANT_ID.
+# Authentication is secretless: GitLab OIDC (id_tokens) -> federated credential on the
+# team_env's own CI identity, created by Terraform from config/teams.yaml (dag_repo, ci_branch).
+# Each identity may write ONLY under dags/<team>_<subenv>/ (ABAC) and only trusts pipelines of
+# this project on that subenv's ci_branch, so branch_subenvs must match ci_branch in teams.yaml.
+# Client and tenant IDs are identifiers, not secrets: take them from
+# `terraform output team_ci` of the platform. No CI variables are required.
 # The runner must be able to pull platform_image from ACR (DOCKER_AUTH_CONFIG or ACR pull access).
 
 spec:
@@ -33,6 +37,12 @@ spec:
     branch_subenvs:
       description: Comma-separated branch=subenv map. Subenv "prod" deploys to the prod instance.
       default: "develop=dev,main=prod"
+    ci_client_ids:
+      description: Comma-separated subenv=client-id map of the team's CI identities (terraform output team_ci).
+      regex: ^[a-z][a-z0-9]{1,9}=[0-9a-fA-F-]{36}(,[a-z][a-z0-9]{1,9}=[0-9a-fA-F-]{36})*$
+    tenant_id:
+      description: Entra tenant ID (terraform output team_ci.*.tenant_id).
+      regex: ^[0-9a-fA-F-]{36}$
     dags_dir:
       description: Folder in the team repo that holds DAG files (synced as the bundle root).
       default: dags
@@ -47,6 +57,8 @@ variables:
   TEAM: $[[ inputs.team ]]
   DAGS_DIR: $[[ inputs.dags_dir ]]
   BRANCH_SUBENVS: $[[ inputs.branch_subenvs ]]
+  CI_CLIENT_IDS: $[[ inputs.ci_client_ids ]]
+  AZURE_TENANT_ID: $[[ inputs.tenant_id ]]
 
 # Resolves TEAM_SUBENV / TEAM_ENV / TARGET (nonprod|prod) for the current branch.
 .resolve_team_env: &resolve_team_env |
@@ -96,11 +108,20 @@ dag-validate:
         echo "team_env ${TEAM_ENV} targets ${TARGET}, but this job deploys ${EXPECT_TARGET}; skipping"; exit 0
       fi
       if [ "${TARGET}" = "prod" ]; then
-        ACCOUNT="$[[ inputs.storage_account_prod ]]"; CLIENT_ID="${AZURE_CLIENT_ID_PROD:?}"
+        ACCOUNT="$[[ inputs.storage_account_prod ]]"
       else
-        ACCOUNT="$[[ inputs.storage_account_nonprod ]]"; CLIENT_ID="${AZURE_CLIENT_ID_NONPROD:?}"
+        ACCOUNT="$[[ inputs.storage_account_nonprod ]]"
       fi
-      az login --service-principal --username "${CLIENT_ID}" --tenant "${AZURE_TENANT_ID:?}" \
+      # Each team_env has its own CI identity; pick the one for this subenv.
+      CLIENT_ID=""
+      IFS=',' read -ra ids <<< "${CI_CLIENT_IDS}"
+      for pair in "${ids[@]}"; do
+        if [ "${pair%%=*}" = "${TEAM_SUBENV}" ]; then CLIENT_ID="${pair#*=}"; fi
+      done
+      if [ -z "${CLIENT_ID}" ]; then
+        echo "no CI identity for subenv ${TEAM_SUBENV} in ci_client_ids"; exit 1
+      fi
+      az login --service-principal --username "${CLIENT_ID}" --tenant "${AZURE_TENANT_ID}" \
         --federated-token "${GITLAB_OIDC_TOKEN}" --allow-no-subscriptions --output none
       # Mirror ONLY this team's folder. --delete-destination removes DAGs deleted from the repo;
       # blob soft delete (7 days) on the account allows recovery from a bad sync.

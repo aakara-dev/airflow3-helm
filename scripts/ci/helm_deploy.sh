@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Deploy the shared Airflow 3 release for one environment.
+# Deploy the shared Airflow 3 release and one helm/airflow-team release per team_env.
 # Inputs: ENV (nonprod|prod), build/<env>/ from the render + terraform-apply jobs.
+# Order: Key Vault CSI secret sync -> bootstrap pre (migrate + teams) -> team releases
+# (ServiceAccounts + pod templates) -> core release -> bootstrap post.
 # shellcheck source=scripts/ci/lib.sh
 source "$(dirname "$0")/lib.sh"
 require_env ENV
@@ -30,19 +32,45 @@ az acr repository show --name "${ACR_LOGIN_SERVER%%.*}" --image "airflow3-platfo
 
 kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-log INFO "syncing secrets from Key Vault ${KEY_VAULT_NAME}"
+# Secrets come from Key Vault through the CSI driver; CI never reads secret values.
+require_kv_csi
+log INFO "applying Key Vault CSI secret sync (vault ${KEY_VAULT_NAME})"
 kv() { jq -er ".key_vault_secret_names.value[\"${1}\"]" "${OUTPUTS}"; }
-sync_secret airflow3-metadata connection "$(kv metadata-connection)"
-sync_secret airflow3-fernet-key fernet-key "$(kv fernet-key)"
-sync_secret airflow3-api-secret-key api-secret-key "$(kv api-secret-key)"
-sync_secret airflow3-jwt-secret jwt-secret "$(kv jwt-secret)"
-sync_secret airflow3-redis-password password "$(kv redis-password)"
-sync_secret airflow3-broker-url connection "$(kv broker-url)"
-sync_secret airflow3-entra-oidc client-secret "$(kv entra-client-secret)"
+SECRET_SYNC_CLIENT_ID="$(tf_out secret_sync_client_id)"
+TENANT_ID="$(tf_out tenant_id)"
+KV_METADATA_CONNECTION="$(kv metadata-connection)"
+KV_FERNET_KEY="$(kv fernet-key)"
+KV_API_SECRET_KEY="$(kv api-secret-key)"
+KV_JWT_SECRET="$(kv jwt-secret)"
+KV_REDIS_PASSWORD="$(kv redis-password)"
+KV_BROKER_URL="$(kv broker-url)"
+KV_ENTRA_CLIENT_SECRET="$(kv entra-client-secret)"
+export SECRET_SYNC_CLIENT_ID TENANT_ID KV_METADATA_CONNECTION KV_FERNET_KEY KV_API_SECRET_KEY \
+  KV_JWT_SECRET KV_REDIS_PASSWORD KV_BROKER_URL KV_ENTRA_CLIENT_SECRET
+# Literal variable list so envsubst leaves anything else untouched.
+# shellcheck disable=SC2016
+envsubst '${NAMESPACE} ${SECRET_SYNC_CLIENT_ID} ${TENANT_ID} ${KEY_VAULT_NAME} ${KV_METADATA_CONNECTION} ${KV_FERNET_KEY} ${KV_API_SECRET_KEY} ${KV_JWT_SECRET} ${KV_REDIS_PASSWORD} ${KV_BROKER_URL} ${KV_ENTRA_CLIENT_SECRET}' \
+  < helm/platform/secret-sync.yaml | kubectl apply -f -
+if ! kubectl -n "${NAMESPACE}" rollout status deployment/airflow3-secret-sync --timeout=300s; then
+  kubectl -n "${NAMESPACE}" describe pod -l app.kubernetes.io/name=airflow3-secret-sync | tail -30 || true
+  die "secret sync pod not ready (check the CSI mount events above: identity, Key Vault RBAC, secret names)"
+fi
+# Synced Secrets appear shortly after the mount succeeds.
+for secret in airflow3-metadata airflow3-fernet-key airflow3-api-secret-key airflow3-jwt-secret \
+  airflow3-redis-password airflow3-broker-url airflow3-entra-oidc; do
+  for _ in $(seq 1 30); do
+    kubectl -n "${NAMESPACE}" get secret "${secret}" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  kubectl -n "${NAMESPACE}" get secret "${secret}" >/dev/null 2>&1 || die "secret ${secret} was not synced from Key Vault"
+done
+log INFO "platform secrets present"
+
 kubectl -n "${NAMESPACE}" get secret airflow3-tls >/dev/null \
   || die "TLS secret airflow3-tls missing in ${NAMESPACE} (cert-manager or pre-provisioned certificate)"
 
 [[ -f "${BUILD}/tf-values.yaml" ]] || die "${BUILD}/tf-values.yaml missing (artifact from render-tf-values)"
+[[ -f "${BUILD}/team-chart-values.yaml" ]] || die "${BUILD}/team-chart-values.yaml missing (artifact from render-tf-values)"
 
 kubectl -n "${NAMESPACE}" create configmap airflow3-team-bootstrap \
   --from-file=teams.txt="${BUILD}/teams.txt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -64,6 +92,21 @@ run_bootstrap() {
 # Teams must exist before the scheduler starts with the per-team executor config.
 log INFO "bootstrap pre-phase (db migrate + create teams)"
 run_bootstrap pre
+
+# Per-team ServiceAccounts and pod templates first, so the scheduler finds every team's
+# template when it starts (the mounts are optional, but a missing one fails that team's tasks).
+while IFS= read -r team_env; do
+  [[ -n "${team_env}" ]] || continue
+  team_release="${RELEASE}-${team_env//_/-}"
+  log INFO "helm upgrade ${team_release} (helm/airflow-team)"
+  helm upgrade --install "${team_release}" helm/airflow-team \
+    --namespace "${NAMESPACE}" \
+    --values helm/airflow-team/values.yaml \
+    --values "${BUILD}/team-chart-values.yaml" \
+    --set-string "teamEnv=${team_env}" \
+    --set-string "image.tag=${TAG}" \
+    --rollback-on-failure --wait --timeout 5m
+done < "${BUILD}/teams.txt"
 
 log INFO "helm upgrade ${RELEASE} (chart ${CHART_VERSION}, image ${TAG})"
 helm repo add apache-airflow https://airflow.apache.org --force-update >/dev/null

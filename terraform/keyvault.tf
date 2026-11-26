@@ -1,4 +1,5 @@
-# Secrets generated here are synced into Kubernetes Secrets by the helm-deploy CI job.
+# Secrets generated here reach Kubernetes through the Key Vault CSI driver
+# (helm/platform/secretproviderclass.yaml); only the secret-sync identity can read them.
 resource "random_bytes" "fernet" {
   length = 32
 }

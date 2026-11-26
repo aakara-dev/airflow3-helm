@@ -73,10 +73,75 @@ def test_roles_mapping(data):
     assert mapping[data["platform"]["admin_groups"]["nonprod"]] == ["Admin"]
 
 
-def test_rejects_double_underscore(data):
+@pytest.mark.parametrize("subenv", ["_dev", "dev_x", "dev-x", "Dev", "d"])
+def test_rejects_bad_subenv(data, subenv):
+    # "_" in a subenv would let cat_dev own cat_dev_x's DAG IDs, objects and blob paths.
     bad = copy.deepcopy(data)
-    bad["teams"]["cat"]["envs"]["nonprod"] = {"_dev": {}}
-    with pytest.raises(r.ConfigError, match="team name rule"):
+    bad["teams"]["cat"]["envs"]["nonprod"] = {subenv: {}}
+    with pytest.raises(r.ConfigError, match="subenv must match"):
+        r.render(bad, "nonprod")
+
+
+def test_kubernetes_executor_section_per_k8s_team(data):
+    values, teams, _ = r.render(data, "nonprod")
+    sections = {k: v for k, v in values["config"].items() if k.endswith("=kubernetes_executor")}
+    assert sorted(sections) == [f"{t}=kubernetes_executor" for t in teams]
+    cat = sections["cat_dev=kubernetes_executor"]
+    assert cat["pod_template_file"] == f"{r.POD_TEMPLATES_ROOT}/cat_dev/pod_template_file.yaml"
+    assert cat["namespace"] == "{{ .Release.Namespace }}"
+    assert "defaultAirflowRepository" in cat["worker_container_repository"]
+
+
+def test_kubernetes_executor_skipped_for_celery_only_team(data):
+    only_celery = copy.deepcopy(data)
+    only_celery["teams"]["fox"]["envs"]["nonprod"]["dev"] = {"executors": ["CeleryExecutor"]}
+    values, _, _ = r.render(only_celery, "nonprod")
+    assert "fox_dev=kubernetes_executor" not in values["config"]
+    names = [v["name"] for v in values["scheduler"]["extraVolumes"]]
+    assert "pod-template-fox-dev" not in names
+
+
+def test_scheduler_mounts_pod_templates(data):
+    values, _, _ = r.render(data, "nonprod")
+    vols = {v["name"]: v for v in values["scheduler"]["extraVolumes"]}
+    mounts = {m["name"]: m for m in values["scheduler"]["extraVolumeMounts"]}
+    assert vols["pod-template-dog-intg"]["configMap"] == {
+        "name": "airflow3-pod-template-dog-intg",
+        "optional": True,
+    }
+    assert mounts["pod-template-dog-intg"]["mountPath"] == f"{r.POD_TEMPLATES_ROOT}/dog_intg"
+    assert mounts["pod-template-dog-intg"]["readOnly"] is True
+
+
+def test_team_ci_tfvars(data):
+    _, _, tfvars = r.render(data, "nonprod")
+    assert tfvars["team_ci"]["cat_dev"] == {"repo": "data-teams/cat-dags", "branch": "develop"}
+    assert tfvars["team_ci"]["cat_uat"] == {"repo": "data-teams/cat-dags", "branch": "release/uat"}
+    # fox has no dag_repo: no CI identity.
+    assert "fox_dev" not in tfvars["team_ci"]
+    _, _, prod = r.render(data, "prod")
+    assert prod["team_ci"]["dog_prod"]["branch"] == "main"
+
+
+def test_ci_branch_required_for_other_subenvs(data):
+    bad = copy.deepcopy(data)
+    bad["teams"]["cat"]["envs"]["nonprod"]["uat"] = {}
+    with pytest.raises(r.ConfigError, match="ci_branch: required"):
+        r.render(bad, "nonprod")
+
+
+@pytest.mark.parametrize(("key", "value", "match"), [("dag_repo", "no-group", "dag_repo")])
+def test_rejects_bad_dag_repo(data, key, value, match):
+    bad = copy.deepcopy(data)
+    bad["teams"]["cat"][key] = value
+    with pytest.raises(r.ConfigError, match=match):
+        r.render(bad, "nonprod")
+
+
+def test_rejects_legacy_ci_principal_ids(data):
+    bad = copy.deepcopy(data)
+    bad["teams"]["cat"]["ci_principal_ids"] = {"nonprod": "00000000-0000-0000-0000-000000000001"}
+    with pytest.raises(r.ConfigError, match="replaced by dag_repo"):
         r.render(bad, "nonprod")
 
 
@@ -98,4 +163,5 @@ def test_cli_writes_outputs(tmp_path):
     assert r.main(["--env", "nonprod", "--out", str(tmp_path)]) == 0
     assert (tmp_path / "teams.txt").read_text().splitlines()[0] == "cat_dev"
     tfvars = json.loads((tmp_path / "terraform.auto.tfvars.json").read_text())
-    assert "airflow3-worker-fox-dev" in tfvars["worker_service_accounts"]
+    assert tfvars["team_envs"][-1] == "fox_dev"
+    assert set(tfvars) == {"team_envs", "team_ci"}

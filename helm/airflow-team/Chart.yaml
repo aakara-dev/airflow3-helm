@@ -1,0 +1,6 @@
+apiVersion: v2
+name: airflow-team
+description: Per-team objects for one team_env on the shared multi-team Airflow 3 instance (one release per team_env).
+type: application
+version: 0.1.0
+appVersion: "3.4.0"

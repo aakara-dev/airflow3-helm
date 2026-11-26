@@ -3,9 +3,12 @@
 # Promotion: develop -> nonprod (automatic); main -> prod (manual gates on apply + deploy).
 # Merge requests run validation only (protected Azure credentials are not exposed to them).
 #
-# Required CI/CD variables (Settings > CI/CD > Variables; protected + masked, scoped per environment):
-#   ARM_CLIENT_ID, ARM_CLIENT_SECRET, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID   existing deployment SP
-#   ACR_NAME                                                               existing ACR (short name)
+# Required CI/CD variables (Settings > CI/CD > Variables; protected, scoped per environment):
+#   ARM_CLIENT_ID, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID   deployment app registration (identifiers, not secrets)
+#   ACR_NAME                                            existing ACR (short name)
+# Azure auth is secretless: each job gets a GitLab OIDC id_token (GITLAB_OIDC_TOKEN) that the
+# deployment app registration trusts through federated credentials for
+# project_path:<this project>:ref_type:branch:ref:develop and :main (see README prerequisites).
 
 workflow:
   rules:
@@ -44,17 +47,28 @@ variables:
     - pip install --no-cache-dir --quiet "uv==${UV_VERSION}"
     - uv sync --frozen --quiet
 
+.oidc:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: api://AzureADTokenExchange
+
 .az:
+  extends: .oidc
   image: $AZ_IMAGE
   before_script:
     - tdnf install -y --quiet gettext git tar gzip >/dev/null
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
 
 .terraform:
+  extends: .oidc
   image:
     name: $TF_IMAGE
     entrypoint: [""]
+  variables:
+    ARM_USE_OIDC: "true"
   before_script:
+    # Read by both the azurerm backend and provider (ARM_OIDC_TOKEN, verified for 4.81.0).
+    - export ARM_OIDC_TOKEN="${GITLAB_OIDC_TOKEN}"
     - cd terraform
     - terraform init -backend-config="envs/${ENV}.backend.hcl"
 
@@ -93,6 +107,8 @@ validate:terraform:
     - terraform -chdir=terraform fmt -check -recursive -diff
     - terraform -chdir=terraform init -backend=false
     - terraform -chdir=terraform validate
+    # Identity/ABAC/firewall assertions against mocked providers (no Azure access needed).
+    - terraform -chdir=terraform test
 
 validate:helm:
   extends: .python
@@ -106,7 +122,8 @@ validate:helm:
     - |
       set -euo pipefail
       for env in nonprod prod; do
-        uv run scripts/tf_outputs_to_values.py scripts/tests/fixtures/tf-outputs.sample.json "build/${env}/tf-values.ci.yaml"
+        uv run scripts/tf_outputs_to_values.py scripts/tests/fixtures/tf-outputs.sample.json "build/${env}/tf-values.ci.yaml" \
+          --team-values "build/${env}/team-values.yaml" --team-chart-values "build/${env}/team-chart-values.ci.yaml"
         args=(--namespace airflow3
               -f helm/values-base.yaml -f "helm/values-${env}.yaml"
               -f "build/${env}/team-values.yaml" -f "build/${env}/tf-values.ci.yaml"
@@ -117,6 +134,16 @@ validate:helm:
         # (it would shadow the baked cluster policies).
         if grep -E '^\s+image: apache/airflow' "build/${env}/rendered.yaml"; then exit 1; fi
         if grep -q 'subPath: airflow_local_settings.py' "build/${env}/rendered.yaml"; then exit 1; fi
+        # Per-team releases: one per team_env.
+        : > "build/${env}/rendered-teams.yaml"
+        while IFS= read -r team_env; do
+          team_args=(--namespace airflow3 -f helm/airflow-team/values.yaml -f "build/${env}/team-chart-values.ci.yaml"
+                     --set-string "teamEnv=${team_env}" --set-string image.tag=ci)
+          helm lint helm/airflow-team "${team_args[@]}"
+          helm template "airflow3-${team_env//_/-}" helm/airflow-team "${team_args[@]}" >> "build/${env}/rendered-teams.yaml"
+        done < "build/${env}/teams.txt"
+        # Guard rail: task pods must never carry metadata-DB or Fernet credentials.
+        if grep -E 'SQL_ALCHEMY_CONN|FERNET_KEY|airflow3-metadata' "build/${env}/rendered-teams.yaml"; then exit 1; fi
       done
 
 # ------------------------------------------------------------------ build
@@ -167,9 +194,11 @@ render-tf-values:
   stage: terraform-apply
   needs: ["validate:python", "terraform-apply"]
   script:
-    - uv run scripts/tf_outputs_to_values.py "build/${ENV}/tf-outputs.json" "build/${ENV}/tf-values.yaml"
+    - >-
+      uv run scripts/tf_outputs_to_values.py "build/${ENV}/tf-outputs.json" "build/${ENV}/tf-values.yaml"
+      --team-values "build/${ENV}/team-values.yaml" --team-chart-values "build/${ENV}/team-chart-values.yaml"
   artifacts:
-    paths: ["build/${ENV}/tf-values.yaml"]
+    paths: ["build/${ENV}/tf-values.yaml", "build/${ENV}/team-chart-values.yaml"]
     expire_in: 7 days
 
 # ------------------------------------------------------------------ deploy

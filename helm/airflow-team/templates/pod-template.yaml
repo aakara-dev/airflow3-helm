@@ -1,0 +1,77 @@
+# KubernetesExecutor pod template for this team_env. The scheduler mounts it at
+# /opt/airflow/pod_templates/teams/<team_env>/ and [<team_env>=kubernetes_executor] points at it
+# (scripts/render_team_config.py). Compared with the chart's default template, task pods:
+#   - run as the team's ServiceAccount (team Azure identity), not airflow3-worker-k8s;
+#   - get NO metadata-DB, Fernet, API-secret or broker credentials: Airflow 3 tasks reach
+#     the metadata DB only through the team-scoped Execution API.
+{{- $team := include "team.env" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airflow3-pod-template-{{ include "team.k8sName" . }}
+  labels:
+    {{- include "team.labels" . | nindent 4 }}
+data:
+  pod_template_file.yaml: |
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: placeholder-name
+      labels:
+        tier: airflow
+        component: worker
+        release: {{ .Values.airflowRelease }}
+        airflow3.platform/team: {{ $team }}
+        azure.workload.identity/use: "true"
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      serviceAccountName: {{ include "team.serviceAccount" . }}
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: {{ .Values.task.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 50000
+        fsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        {{- toYaml .Values.task.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.task.tolerations | nindent 8 }}
+      containers:
+        - name: base
+          image: {{ printf "%s:%s" (required "image.repository is required" .Values.image.repository) (required "image.tag is required" .Values.image.tag) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ .Values.platformConfigMap }}
+          env:
+            - name: AIRFLOW__CORE__EXECUTOR
+              value: {{ .Values.executor | quote }}
+            - name: AIRFLOW_HOME
+              value: /opt/airflow
+            - name: AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID
+              value: wasb_default
+            - name: AIRFLOW_CONN_WASB_DEFAULT
+              value: {{ required "wasbConnection is required" .Values.wasbConnection | squote }}
+          resources:
+            {{- toYaml .Values.task.resources | nindent 12 }}
+          volumeMounts:
+            - name: logs
+              mountPath: /opt/airflow/logs
+            - name: config
+              mountPath: /opt/airflow/airflow.cfg
+              subPath: airflow.cfg
+              readOnly: true
+      volumes:
+        - name: logs
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: {{ .Values.airflowRelease }}-config

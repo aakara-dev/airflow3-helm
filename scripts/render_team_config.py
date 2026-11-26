@@ -8,9 +8,11 @@
 Outputs (in --out, default build/<env>/):
   team-values.yaml  Helm values fragment: multi-team core config, per-team executors,
                     one WasbDagBundle per team_env, one Celery worker set per team_env,
-                    and a ConfigMap with platform env vars (team list, FAB role mapping).
-  teams.txt         One team_env per line, consumed by the bootstrap Job.
-  terraform.auto.tfvars.json  team_envs + CI principals for terraform/identity.tf.
+                    one [<team_env>=kubernetes_executor] section + pod template mount per
+                    team_env, and a ConfigMap with platform env vars (team list, role mapping).
+  teams.txt         One team_env per line, consumed by the bootstrap Job and the per-team
+                    helm/airflow-team releases.
+  terraform.auto.tfvars.json  team_envs + DAG-deploy CI (repo, branch) for terraform/identity.tf.
 
 Usage:
   uv run scripts/render_team_config.py --env nonprod [--out build/nonprod] [--check]
@@ -32,6 +34,14 @@ import yaml
 ENVIRONMENTS = ("nonprod", "prod")
 # Mirrors airflow.models.team.TEAM_NAME_PATTERN (Airflow 3.4.0), used with re.fullmatch.
 TEAM_NAME_PATTERN = r"(?!.*__)[a-z0-9_-]{3,50}"
+TEAM_KEY_PATTERN = r"[a-z][a-z0-9]{1,20}"
+# No "_" in team keys or subenvs: "<team_env>_" must be an unambiguous prefix for DAG IDs,
+# object names and blob paths (cat_dev must not own cat_dev_x's names).
+SUBENV_PATTERN = r"[a-z][a-z0-9]{1,9}"
+# GitLab project path and branch, as they appear in the OIDC token subject.
+REPO_PATTERN = r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+"
+BRANCH_PATTERN = r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*"
+DEFAULT_CI_BRANCHES = {"dev": "develop", "prod": "main"}
 # Kubernetes object names (worker sets, ServiceAccounts) cannot contain underscores.
 K8S_NAME_PATTERN = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
 ALLOWED_EXECUTORS = ("CeleryExecutor", "KubernetesExecutor")
@@ -44,6 +54,9 @@ DAGS_CONTAINER = "dags"
 BUNDLE_REFRESH_SECONDS = 60
 TEAM_ROLE_PREFIX = "team__"  # FAB role that marks team membership, e.g. team__cat_dev
 PLATFORM_CONFIGMAP = f"{RELEASE_PREFIX}-platform-teams"
+# Per-team KubernetesExecutor pod templates (ConfigMaps from helm/airflow-team), mounted
+# into the scheduler at <root>/<team_env>/pod_template_file.yaml.
+POD_TEMPLATES_ROOT = "/opt/airflow/pod_templates/teams"
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +71,11 @@ def k8s_name(team_env: str) -> str:
 
 def worker_sa_name(team_env: str) -> str:
     return f"{RELEASE_PREFIX}-worker-{k8s_name(team_env)}"
+
+
+def pod_template_configmap(team_env: str) -> str:
+    """Must match helm/airflow-team/templates/pod-template.yaml."""
+    return f"{RELEASE_PREFIX}-pod-template-{k8s_name(team_env)}"
 
 
 def load(path: Path) -> dict:
@@ -95,23 +113,36 @@ def team_envs(data: dict, env: str) -> list[dict]:
 
     for team, spec in sorted((data.get("teams") or {}).items()):
         where = f"teams.{team}"
-        if not re.fullmatch(r"[a-z][a-z0-9]{1,20}", str(team)):
+        if not re.fullmatch(TEAM_KEY_PATTERN, str(team)):
             raise ConfigError(f"{where}: team key must be lower-case alphanumeric (no '_' or '-')")
         spec = spec or {}
         fab_role = spec.get("fab_role", "User")
         if fab_role not in ALLOWED_FAB_ROLES:
             raise ConfigError(f"{where}.fab_role: {fab_role!r} not in {ALLOWED_FAB_ROLES}")
+        if "ci_principal_ids" in spec:
+            raise ConfigError(
+                f"{where}.ci_principal_ids: replaced by dag_repo (Terraform creates the CI identity)"
+            )
+        dag_repo = spec.get("dag_repo")
+        if dag_repo is not None and not re.fullmatch(REPO_PATTERN, str(dag_repo)):
+            raise ConfigError(f"{where}.dag_repo: expected a GitLab project path, got {dag_repo!r}")
         subenvs = (spec.get("envs") or {}).get(env) or {}
         if subenvs:
             group = _guid((spec.get("entra_groups") or {}).get(env), f"{where}.entra_groups.{env}")
-        ci_principal = (spec.get("ci_principal_ids") or {}).get(env)
-        if ci_principal is not None:
-            _guid(ci_principal, f"{where}.ci_principal_ids.{env}")
 
         for subenv, sub in sorted(subenvs.items()):
             sub = sub or {}
             team_env = f"{team}_{subenv}"
             swhere = f"{where}.envs.{env}.{subenv}"
+            if not re.fullmatch(SUBENV_PATTERN, str(subenv)):
+                raise ConfigError(f"{swhere}: subenv must match {SUBENV_PATTERN} (no '_' or '-')")
+            ci_branch = sub.get("ci_branch", DEFAULT_CI_BRANCHES.get(subenv))
+            if dag_repo and ci_branch is None:
+                raise ConfigError(
+                    f"{swhere}.ci_branch: required for subenvs other than {sorted(DEFAULT_CI_BRANCHES)}"
+                )
+            if ci_branch is not None and not re.fullmatch(BRANCH_PATTERN, str(ci_branch)):
+                raise ConfigError(f"{swhere}.ci_branch: invalid branch name {ci_branch!r}")
             if not re.fullmatch(TEAM_NAME_PATTERN, team_env):
                 raise ConfigError(f"{swhere}: {team_env!r} violates Airflow team name rule")
             if not re.fullmatch(K8S_NAME_PATTERN, k8s_name(team_env)):
@@ -129,7 +160,7 @@ def team_envs(data: dict, env: str) -> list[dict]:
                     "executors": _executors(sub.get("executors", default_execs), f"{swhere}.executors"),
                     "entra_group": group,
                     "fab_role": fab_role,
-                    "ci_principal_id": ci_principal,
+                    "ci": {"repo": dag_repo, "branch": ci_branch} if dag_repo else None,
                     "worker_set": ws,
                 }
             )
@@ -203,6 +234,52 @@ def worker_sets(envs: list[dict]) -> list[dict]:
     return sets
 
 
+def kubernetes_executor_config(envs: list[dict]) -> dict[str, dict]:
+    """One [<team_env>=kubernetes_executor] section per team_env.
+
+    Team-scoped executor sections do not fall back to [kubernetes_executor], so every key the
+    executor needs is repeated, with the same templated values the chart uses (values.yaml).
+    The pod template comes from the team's helm/airflow-team release: it runs as the team's
+    ServiceAccount (team Azure identity) and carries no metadata-DB credentials.
+    """
+    return {
+        f"{e['team_env']}=kubernetes_executor": {
+            "namespace": "{{ .Release.Namespace }}",
+            "pod_template_file": f"{POD_TEMPLATES_ROOT}/{e['team_env']}/pod_template_file.yaml",
+            "worker_container_repository": "{{ .Values.images.airflow.repository | default .Values.defaultAirflowRepository }}",
+            "worker_container_tag": "{{ .Values.images.airflow.tag | default .Values.defaultAirflowTag }}",
+            "multi_namespace_mode": "False",
+            "delete_worker_pods": "True",
+            "delete_worker_pods_on_failure": "False",
+            "worker_pods_creation_batch_size": 16,
+        }
+        for e in envs
+        if "KubernetesExecutor" in e["executors"]
+    }
+
+
+def scheduler_pod_template_mounts(envs: list[dict]) -> dict:
+    k8s_envs = [e["team_env"] for e in envs if "KubernetesExecutor" in e["executors"]]
+    return {
+        # optional: the scheduler must start before a new team's release exists.
+        "extraVolumes": [
+            {
+                "name": f"pod-template-{k8s_name(t)}",
+                "configMap": {"name": pod_template_configmap(t), "optional": True},
+            }
+            for t in k8s_envs
+        ],
+        "extraVolumeMounts": [
+            {
+                "name": f"pod-template-{k8s_name(t)}",
+                "mountPath": f"{POD_TEMPLATES_ROOT}/{t}",
+                "readOnly": True,
+            }
+            for t in k8s_envs
+        ],
+    }
+
+
 def render(data: dict, env: str) -> tuple[dict, list[str], dict]:
     envs = team_envs(data, env)
     team_list = [e["team_env"] for e in envs]
@@ -213,7 +290,9 @@ def render(data: dict, env: str) -> tuple[dict, list[str], dict]:
                 # Set directly: chart 1.22.0's dagProcessor.dagBundleConfigList schema has no team_name.
                 "dag_bundle_config_list": json.dumps(bundle_config(envs), separators=(",", ":")),
             },
+            **kubernetes_executor_config(envs),
         },
+        "scheduler": scheduler_pod_template_mounts(envs),
         "workers": {"celery": {"sets": worker_sets(envs)}},
         "extraConfigMaps": {
             PLATFORM_CONFIGMAP: {
@@ -235,8 +314,7 @@ def render(data: dict, env: str) -> tuple[dict, list[str], dict]:
     }
     tfvars = {
         "team_envs": team_list,
-        "team_ci_principals": {e["team_env"]: e["ci_principal_id"] for e in envs if e["ci_principal_id"]},
-        "worker_service_accounts": [worker_sa_name(e["team_env"]) for e in envs],
+        "team_ci": {e["team_env"]: e["ci"] for e in envs if e["ci"]},
     }
     return values, team_list, tfvars
 

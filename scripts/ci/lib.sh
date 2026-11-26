@@ -19,9 +19,11 @@ image_tag() {
   printf '3.4.0-py3.12-%s' "${sha}"
 }
 
+# Secretless: GitLab OIDC id_token (job `id_tokens: GITLAB_OIDC_TOKEN`) exchanged through a
+# federated credential on the deployment app registration. No client secret exists.
 az_login() {
-  require_env ARM_CLIENT_ID ARM_CLIENT_SECRET ARM_TENANT_ID ARM_SUBSCRIPTION_ID
-  az login --service-principal --username "${ARM_CLIENT_ID}" --password "${ARM_CLIENT_SECRET}" \
+  require_env ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID GITLAB_OIDC_TOKEN
+  az login --service-principal --username "${ARM_CLIENT_ID}" --federated-token "${GITLAB_OIDC_TOKEN}" \
     --tenant "${ARM_TENANT_ID}" --output none
   az account set --subscription "${ARM_SUBSCRIPTION_ID}"
   log INFO "az account: $(az account show --query '{name:name,id:id}' -o tsv | tr '\t' ' ')"
@@ -60,14 +62,11 @@ kube_context() {
   log INFO "kube context: ${ctx}"
 }
 
-# Read a Key Vault secret and upsert it as a Kubernetes Secret key without echoing the value.
-sync_secret() {
-  local k8s_name="$1" k8s_key="$2" kv_secret="$3"
-  { set +x; } 2>/dev/null
-  az keyvault secret show --vault-name "${KEY_VAULT_NAME}" --name "${kv_secret}" --query value -o tsv \
-    | tr -d '\n' \
-    | kubectl create secret generic "${k8s_name}" --namespace "${NAMESPACE}" \
-        --from-file="${k8s_key}=/dev/stdin" --dry-run=client -o yaml \
-    | kubectl apply -f - >/dev/null
-  log INFO "secret synced: ${k8s_name}/${k8s_key} <- keyvault:${kv_secret}"
+# The Key Vault CSI driver (AKS add-on azure-keyvault-secrets-provider) must be installed:
+# platform secrets reach the cluster only through it (helm/platform/secret-sync.yaml).
+require_kv_csi() {
+  kubectl get csidriver secrets-store.csi.k8s.io >/dev/null 2>&1 \
+    || die "CSI driver secrets-store.csi.k8s.io missing: enable the AKS add-on azure-keyvault-secrets-provider"
+  kubectl get crd secretproviderclasses.secrets-store.csi.x-k8s.io >/dev/null 2>&1 \
+    || die "SecretProviderClass CRD missing: enable the AKS add-on azure-keyvault-secrets-provider"
 }

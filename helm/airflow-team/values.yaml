@@ -1,0 +1,36 @@
+# One release per team_env, installed by scripts/ci/helm_deploy.sh after the core release:
+#   helm upgrade --install airflow3-<team-env> helm/airflow-team \
+#     -f helm/airflow-team/values.yaml -f build/<env>/team-chart-values.yaml \
+#     --set teamEnv=<team_env> --set image.tag=<tag>
+# Generated inputs (build/<env>/team-chart-values.yaml, scripts/tf_outputs_to_values.py):
+# image.repository, tenantId, workloadIdentityClientIds, wasbConnection.
+
+teamEnv: ""                      # <team>_<subenv> from config/teams.yaml, e.g. cat_dev
+workloadIdentityClientIds: {}    # team_env => client ID (terraform output team_workload_identity_client_ids)
+tenantId: ""
+wasbConnection: ""               # AIRFLOW_CONN_WASB_DEFAULT JSON (host only; auth = Workload Identity)
+
+# Core release the team objects attach to: its airflow.cfg ConfigMap and platform env ConfigMap.
+airflowRelease: airflow3
+platformConfigMap: airflow3-platform-teams
+# Same value as `executor` in helm/values-base.yaml (the chart's own pod template sets it too).
+executor: "CeleryExecutor,KubernetesExecutor"
+
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# KubernetesExecutor task pods of this team. Mirrors workers.* in helm/values-base.yaml.
+task:
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { cpu: "2", memory: 4Gi }
+  terminationGracePeriodSeconds: 600
+  nodeSelector:
+    airflow3.platform/pool: worker
+  tolerations:
+    - key: airflow3.platform/pool
+      operator: Equal
+      value: worker
+      effect: NoSchedule

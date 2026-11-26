@@ -32,6 +32,17 @@ resource "azurerm_storage_account" "airflow" {
   }
 
   tags = local.tags
+
+  lifecycle {
+    # An empty firewall with public access would resolve to default_action = Allow, i.e.
+    # every DAG, log and temp file reachable from the internet with any Entra token.
+    precondition {
+      condition = !var.storage_public_network_access_enabled || (
+        length(var.storage_allowed_ip_ranges) + length(var.storage_allowed_subnet_ids) > 0
+      )
+      error_message = "storage_public_network_access_enabled = true requires storage_allowed_ip_ranges or storage_allowed_subnet_ids (empty would allow all networks)."
+    }
+  }
 }
 
 # dags: team folders <team_env>/ are created by the first team pipeline sync.

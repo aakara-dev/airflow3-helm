@@ -2,12 +2,17 @@
 #
 # Read by:
 #   - scripts/render_team_config.py  -> Helm values (bundles, executors, worker sets, role mapping)
-#   - terraform/identity.tf          -> per-team federated credentials + CI blob-prefix RBAC
-#   - helm/bootstrap/                -> team creation (via the rendered teams.txt)
+#   - terraform/identity.tf          -> one Azure identity per team_env (runtime + DAG-deploy CI)
+#   - helm/bootstrap/, helm/airflow-team/ -> team creation and per-team objects (via teams.txt)
 #
 # One Airflow instance per platform environment (nonprod, prod) is shared by every team.
 # An Airflow "team" is a team sub-environment: <team>_<subenv>, e.g. cat_dev.
-# Team names must match Airflow's TEAM_NAME_PATTERN (?!.*__)[a-z0-9_-]{3,50}.
+# Team keys are [a-z][a-z0-9]{1,20}; subenvs are [a-z][a-z0-9]{1,9}. Neither may contain
+# "_", so "<team_env>_" is an unambiguous prefix for DAG IDs, objects and blob paths.
+#
+# DAG deploy CI: each team_env gets its own Azure identity, federated to GitLab pipelines of
+# `dag_repo` on one branch. The branch is `ci_branch` on the subenv, defaulting to
+# develop for "dev" and main for "prod"; any other subenv must set it.
 #
 # Placeholder object IDs (00000000-...) must be replaced with real Entra ID values.
 
@@ -32,15 +37,13 @@ teams:
       prod: "00000000-0000-0000-0000-0000000c0002" # airflow-prod-cat
     # FAB base role granted to the group (Viewer | User | Op).
     fab_role: User
-    # Service principal / managed identity used by the team's DAG repo pipeline.
-    # Gets write access only to dags/<team_env>/ (ABAC condition). Optional.
-    ci_principal_ids:
-      nonprod: "00000000-0000-0000-0000-0000000c00c1"
-      prod: "00000000-0000-0000-0000-0000000c00c2"
+    # GitLab project whose pipelines deploy this team's DAGs. Optional: without it no CI
+    # identity is created and the team cannot publish DAGs.
+    dag_repo: data-teams/cat-dags
     envs:
       nonprod:
         dev: {}
-        uat: {}
+        uat: { ci_branch: release/uat }
       prod:
         prod:
           worker_set: { min_replicas: 1, max_replicas: 10 }
@@ -50,16 +53,14 @@ teams:
       nonprod: "00000000-0000-0000-0000-0000000d0001" # airflow-nonprod-dog
       prod: "00000000-0000-0000-0000-0000000d0002" # airflow-prod-dog
     fab_role: User
-    ci_principal_ids:
-      nonprod: "00000000-0000-0000-0000-0000000d00c1"
-      prod: "00000000-0000-0000-0000-0000000d00c2"
+    dag_repo: data-teams/dog-dags
     envs:
       nonprod:
         dev:
           # Heavy-workload sub-env: KubernetesExecutor is the default here.
           executors: [KubernetesExecutor, CeleryExecutor]
-        intg: {}
-        uat: {}
+        intg: { ci_branch: release/intg }
+        uat: { ci_branch: release/uat }
       prod:
         prod:
           worker_set: { min_replicas: 1, max_replicas: 10 }
